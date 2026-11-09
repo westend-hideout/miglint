@@ -1,0 +1,116 @@
+# miglint
+
+Rails のスキーマ変更を、**DB に接続せずに**静的に検査する linter。Rust で作り、gem として配る。
+
+> まだ設計の段階で、コードはない。この README は「何を目指すか」と「次に何から始めるか」のメモを兼ねる。
+
+## 目指すもの
+
+strong_migrations のように危険なスキーマ変更を止めたい。ただし次の点で違うものにする。
+
+- **DB につながない**: 差分(コード)だけで判定する。同じ差分なら、いつ誰が流しても同じ結果になる。CI に DB の認証情報を渡さなくてよい。数秒で終わる
+- **マイグレーションを実行しない**: strong_migrations はマイグレーションの実行中に検出するので、Ridgepole のような「スキーマの差分で適用する」ツールでは使えない。miglint はファイルを読むだけなので、どちらにも対応できる
+- **Rails に特化する**: 守備範囲を狭めて、確実に判定できるものだけを扱う。他のフレームワークや DB を網羅することは目指さない
+- **コードまで見る**: 例えばカラムを消すときに、モデルの `ignored_columns` が**デプロイ済みか**(PR の元のブランチにあるか)まで確かめる。同じ PR で足しただけなら危険と判定する
+
+### 想定する使い方
+
+同じ CLI を手元と CI の両方で使う。
+
+```
+$ miglint                      # 手元: origin/main との分岐点と、作業中のファイルを比べる
+$ miglint --base <sha> --format github   # CI: PR の元と比べ、PR に注釈を付ける。問題があれば終了コード 1
+```
+
+- 主な使い方は CI(確実に止める)。手元は早く気付くため
+- 承知の上で危険な操作をする場合に備えて、警告を止める仕組み(コメントや設定ファイル)を用意する
+
+## 判定の考え方
+
+規則を 3 つに分ける。
+
+| 区分 | 例 | 判定 | 出し方 |
+|---|---|---|---|
+| A. データの量に関係なく危険 | `ignored_columns` なしでのカラムの削除・名前の変更、テーブル名の変更、型を狭める変更、ALTER の前に `lock_wait_timeout` を短くしていない | 確実 | エラー |
+| B. DB の版で決まる | カラムの追加が INSTANT で済むか、型の変更でテーブルを作り直すか | 設定の版で確実 | エラーまたは警告 |
+| C. データの量で決まる | インデックスの追加、テーブルを作り直す ALTER、`update_all` などのデータの書き換え | 「危険かもしれない」まで | 警告+行数の確かめ方(SQL)を示す |
+
+- 大きいと分かっているテーブルは設定の `large_tables` に書けば、C をエラーにできる
+- テーブルが小さくても、長いトランザクションがメタデータロックを持っていると ALTER で全体が止まる。これは事前には分からないので、A の `lock_wait_timeout` の規則で防ぐ
+- 判定できないもの(`execute` の生の SQL が読めない、ループで操作を組み立てている、など)は黙って通さず、「判定できない」と出す
+
+### DB の版
+
+本番の版を、リポジトリの設定ファイルに書いてもらう。
+
+```yaml
+# .miglint.yml(形は未定)
+database:
+  engine: aurora-mysql
+  version: "3.08"
+large_tables: [orders]
+```
+
+- 優先順位: 引数 `--db-version` > 設定ファイル > Terraform の `engine_version` > compose.yaml や CI の image
+- compose.yaml などから読んだ版は手元の版で、本番とずれることが多い(手元は本家の `mysql:8.0`、本番は Aurora など)。推測として扱い、出所を必ず表示する
+- 版が分からないときは、対応している中で一番古い版として保守的に判定する
+- `miglint init` で、推測した版から設定ファイルを作れるようにしたい
+
+## 対象外にすること
+
+- 本番の DB と Schemafile のずれ。これは `ridgepole --dry-run` などに任せる
+- テーブルの行数を DB から取ること。将来 `--database-url` で任意に取りに行く機能を足すかもしれないが、MVP ではやらない
+
+## 構成の案
+
+```
+入力                                   共通の中間表現          規則                  出力
+Rails のマイグレーション ─┐                                 ┌ MySQL / Aurora(版ごと)┐
+Ridgepole などの差分 ─────┴─▶ enum Operation { ... } ──▶ ┤                         ├──▶ 端末 / GitHub の注釈
+                                                           └ (PostgreSQL は後で)    ┘
+```
+
+- 入力ごとに共通の Operation に変換し、規則は Operation だけを見る。入力を足しても規則は書き直さない
+- Ruby のコードは Prism の Rust バインディング(`ruby-prism` crate)で読む
+- 宣言型(Ridgepole など)は、PR の元と変更後のスキーマのファイルを両方読んで、差分を自分で計算する
+- 作る側で手入れし続ける必要があるもの: Aurora の版と MySQL 8.0 の版の対応表、版ごとに各操作が INSTANT / INPLACE / COPY のどれになるかの表(どちらも一次資料で確かめる)
+
+## 既存のツール(2026-11-10 に調べた範囲)
+
+| ツール | 方式 | miglint との違い |
+|---|---|---|
+| [strong_migrations](https://github.com/ankane/strong_migrations) | マイグレーションの実行中に検出する | Ridgepole などでは使えない |
+| [strong_schema](https://github.com/shoma07/strong_schema) | Ridgepole の apply に組み込む gem | Ruby と DB 接続が要る。★1 |
+| [Squawk](https://github.com/sbdchd/squawk) | SQL を静的に検査する(Rust 製) | PostgreSQL だけ、SQL だけ |
+| [Atlas](https://atlasgo.io/versioned/lint) `migrate lint` | SQL を静的に検査する | v0.38 から有料プランのみ |
+
+Rails の DSL を DB なしで読み、MySQL(Aurora)まで扱うものは見つからなかった。調べたのは Web の検索と GitHub の検索だけなので、実装に入る前にもう一度探す。
+
+## 配り方
+
+- 本命は **gem**。中身はビルド済みの Rust のバイナリにする(rubric と同じ形)。Rails の人は Gemfile に書いて `bundle exec miglint` で使える
+- crates.io(`cargo install`)と GitHub Releases も出す。Homebrew の tap は後で
+- 名前の確認: GitHub と RubyGems では空いていた(GitHub に ★1 の同名が 1 つ)。**crates.io はまだ確かめていない**
+
+## 次にやること
+
+1. **Rust を入れる**: `mise use -g rust`。入れたら `cargo search miglint` で crates.io の名前を確かめる
+2. **業務のスキーマ管理のツールを確かめる**: 業務では Rails のマイグレーションではなく、スキーマのファイル(`schema.rb` か `Schemafile`)の差分で適用するツールを使っている。Ridgepole を別の名前で使っている可能性が高い。業務のリポジトリで次を流して確かめる。最初に対応する入力がこれで決まる
+
+   ```
+   rg -n "ridgepole|sqldef|mysqldef|skeema|atlas" Gemfile Gemfile.lock lib/tasks bin Makefile .github
+   ```
+
+   あわせて、Schemafile とアプリ(`app/models`)が同じリポジトリにあるかも確かめる。別なら `ignored_columns` の検査はできない
+3. **業務の DB の版を確かめる**: Aurora MySQL のはず。`SELECT AURORA_VERSION();`
+4. **設計を決める**(design-advisor の手順で、戻せないものから)
+   - 共通の Operation の形
+   - gem での配り方(プラットフォームごとの gem にバイナリを入れる)
+   - 設定ファイルの形と名前
+5. **MVP**: 入力は業務のツールだけ、DB は Aurora MySQL だけ、規則は 3〜5 個(目玉は `ignored_columns`)、出力は端末と GitHub の注釈
+
+## 未決のこと
+
+- README とメッセージの言語(OSS として英語にするか)
+- ライセンス
+- 公開の時期(今は非公開)
