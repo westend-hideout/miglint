@@ -8,6 +8,7 @@
 //! 規則の ID は、使う人が警告を止めるときに書くので、一度決めたら変えない。
 
 use crate::diff::{Operation, Side};
+use crate::models::IgnoredStatus;
 use crate::schema::Column;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,11 +32,22 @@ pub struct Finding {
 }
 
 /// 操作の並びを判定する。
-pub fn check(operations: &[Operation]) -> Vec<Finding> {
-    operations.iter().filter_map(check_one).collect()
+///
+/// `ignored_status` は、`(テーブル, カラム)` を受け取り、ignored_columns がデプロイ済みかを返す。
+pub fn check(
+    operations: &[Operation],
+    ignored_status: impl Fn(&str, &str) -> IgnoredStatus,
+) -> Vec<Finding> {
+    operations
+        .iter()
+        .filter_map(|operation| check_one(operation, &ignored_status))
+        .collect()
 }
 
-fn check_one(operation: &Operation) -> Option<Finding> {
+fn check_one(
+    operation: &Operation,
+    ignored_status: &impl Fn(&str, &str) -> IgnoredStatus,
+) -> Option<Finding> {
     let (side, line) = operation.location();
     let finding = |rule, severity, title: String, help: String| Finding {
         rule,
@@ -47,16 +59,34 @@ fn check_one(operation: &Operation) -> Option<Finding> {
     };
 
     match operation {
-        Operation::RemoveColumn { table, column } => Some(finding(
-            "remove-column",
-            Severity::Error,
-            format!("{table}.{} を削除しています", column.name),
-            format!(
-                "動いているアプリは起動時のカラムの一覧を覚えているため、カラムだけが先に消えると INSERT などが失敗します。\n\
-                 先にモデルの ignored_columns に \"{}\" を足してデプロイし、その後でカラムを削除してください。",
-                column.name
-            ),
-        )),
+        Operation::RemoveColumn { table, column } => {
+            let name = &column.name;
+            let reason = "動いているアプリは起動時のカラムの一覧を覚えているため、カラムだけが先に消えると INSERT などが失敗します。";
+            let help = match ignored_status(table, name) {
+                IgnoredStatus::Deployed => return None,
+                IgnoredStatus::AddedInThisChange { model } => format!(
+                    "{model} の ignored_columns に \"{name}\" を足していますが、まだデプロイされていません。\n\
+                     {reason}\nignored_columns の変更だけを先にデプロイし、カラムの削除は別の変更に分けてください。"
+                ),
+                IgnoredStatus::Missing { model } => format!(
+                    "{model} の ignored_columns に \"{name}\" がありません。\n\
+                     {reason}\n先に ignored_columns に \"{name}\" を足してデプロイし、その後でカラムを削除してください。"
+                ),
+                IgnoredStatus::Unreadable { model } => format!(
+                    "{model} の ignored_columns を読めなかったので、\"{name}\" がデプロイ済みかを確かめられません。\n\
+                     {reason}\nignored_columns に \"{name}\" があり、デプロイ済みであることを確かめてください。"
+                ),
+                IgnoredStatus::NoModel => format!(
+                    "テーブル {table} を使うモデルが見つからなかったので、ignored_columns を確かめられません。\n\
+                     {reason}\n先にモデルの ignored_columns に \"{name}\" を足してデプロイし、その後でカラムを削除してください。\n\
+                     モデルのクラス名からテーブル名を推測できない場合は、モデルに self.table_name を書くと見つけられます。"
+                ),
+                IgnoredStatus::NotChecked => format!(
+                    "{reason}\n先にモデルの ignored_columns に \"{name}\" を足してデプロイし、その後でカラムを削除してください。"
+                ),
+            };
+            Some(finding("remove-column", Severity::Error, format!("{table}.{name} を削除しています"), help))
+        }
         Operation::RenameColumn { table, from, column } => Some(finding(
             "rename-column",
             Severity::Error,
@@ -163,10 +193,12 @@ mod tests {
     use crate::schema::parse;
 
     fn check_sources(old: &str, new: &str) -> Vec<(&'static str, Severity)> {
-        check(&diff(&parse(old).unwrap(), &parse(new).unwrap()))
-            .into_iter()
-            .map(|finding| (finding.rule, finding.severity))
-            .collect()
+        check(&diff(&parse(old).unwrap(), &parse(new).unwrap()), |_, _| {
+            IgnoredStatus::NotChecked
+        })
+        .into_iter()
+        .map(|finding| (finding.rule, finding.severity))
+        .collect()
     }
 
     fn users(body: &str) -> String {

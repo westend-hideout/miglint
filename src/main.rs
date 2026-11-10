@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use miglint::git::Repo;
+use miglint::models::{IgnoredStatus, Model, ignored_status, parse_models};
 use miglint::report::{Paths, render};
 use miglint::rules::Severity;
 use miglint::schema::Schema;
@@ -52,6 +53,8 @@ fn run(cli: &Cli) -> Result<bool> {
     let new = parse_schema(&read(&path)?, &path.display().to_string())?;
     let new_label = path.display().to_string();
 
+    // git で比べるときだけ、モデルの ignored_columns をデプロイ済みの時点と比べられる
+    let mut git_base = None;
     let (old, old_label) = match &cli.old {
         Some(old_path) => {
             let label = old_path.display().to_string();
@@ -67,11 +70,30 @@ fn run(cli: &Cli) -> Result<bool> {
             let label = format!("{}:{}", base.name, repo.relative(&path)?);
             // 分岐点にファイルがなければ、空のスキーマから作ったものとして扱う
             let source = repo.show(&base.commit, &path)?.unwrap_or_default();
+            git_base = Some((repo, base.commit));
             (parse_schema(&source, &label)?, label)
         }
     };
 
-    let findings = rules::check(&diff::diff(&old, &new));
+    let operations = diff::diff(&old, &new);
+    let removes_columns = operations
+        .iter()
+        .any(|operation| matches!(operation, diff::Operation::RemoveColumn { .. }));
+    let new_models = match &git_base {
+        Some((repo, _)) if removes_columns => read_models(repo.root())?,
+        _ => Vec::new(),
+    };
+    let findings = rules::check(&operations, |table, column| match &git_base {
+        None => IgnoredStatus::NotChecked,
+        Some((repo, commit)) => ignored_status(table, column, &new_models, |relative| {
+            // 読めないときは、分岐点にモデルがなかったものとして扱う(=デプロイ済みとは言わない)
+            repo.show_relative(commit, relative)
+                .ok()
+                .flatten()
+                .map(|source| parse_models(relative, &source))
+                .unwrap_or_default()
+        }),
+    });
     print!(
         "{}",
         render(
@@ -99,6 +121,31 @@ fn find_default_path() -> Result<PathBuf> {
             DEFAULT_PATHS.join("、")
         ),
     }
+}
+
+/// 作業中の `app/models` の下のモデルを、すべて読む。
+fn read_models(root: &Path) -> Result<Vec<Model>> {
+    let mut models = Vec::new();
+    let mut directories = vec![root.join("app/models")];
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rb") {
+                let relative = path.strip_prefix(root).unwrap_or(&path);
+                let relative: Vec<_> = relative
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect();
+                models.extend(parse_models(&relative.join("/"), &read(&path)?));
+            }
+        }
+    }
+    Ok(models)
 }
 
 fn read(path: &Path) -> Result<String> {
