@@ -49,11 +49,21 @@ impl Repo {
 
     /// `commit` の時点の `path` の中身。その時点にファイルがなければ `None`。
     pub fn show(&self, commit: &str, path: &Path) -> Result<Option<String>> {
-        let spec = format!("{commit}:{}", self.relative(path)?);
+        self.show_relative(commit, &self.relative(path)?)
+    }
+
+    /// `commit` の時点の、リポジトリの根からの相対パス `relative` の中身。なければ `None`。
+    pub fn show_relative(&self, commit: &str, relative: &str) -> Result<Option<String>> {
+        let spec = format!("{commit}:{relative}");
         if git(&self.root, &["cat-file", "-e", &spec]).is_err() {
             return Ok(None);
         }
         git(&self.root, &["show", &spec]).map(Some)
+    }
+
+    /// リポジトリの根。
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// リポジトリの根からの相対パス(git の書き方で `/` 区切り)。

@@ -243,3 +243,81 @@ fn rejects_an_unknown_base() {
         out.stderr
     );
 }
+
+// ---- ignored_columns がデプロイ済みかを確かめる ----
+
+const USER_MODEL: &str = "class User < ApplicationRecord\nend\n";
+const USER_MODEL_IGNORING_NICKNAME: &str =
+    "class User < ApplicationRecord\n  self.ignored_columns += [\"nickname\"]\nend\n";
+
+/// main にスキーマとモデルを commit し、feature ブランチで nickname を消す。
+fn repo_removing_nickname(model_on_main: &str, model_on_feature: &str) -> TempRepo {
+    let repo = TempRepo::new();
+    repo.write("db/Schemafile", USERS_WITH_NICKNAME);
+    repo.write("app/models/user.rb", model_on_main);
+    repo.commit_all("init");
+    repo.git(&["switch", "--quiet", "-c", "feature"]);
+    repo.write("db/Schemafile", USERS_WITHOUT_NICKNAME);
+    repo.write("app/models/user.rb", model_on_feature);
+    repo
+}
+
+#[test]
+fn allows_removing_a_column_when_ignored_columns_is_deployed() {
+    let repo = repo_removing_nickname(USER_MODEL_IGNORING_NICKNAME, USER_MODEL_IGNORING_NICKNAME);
+
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, "エラー 0 件、警告 0 件、判定できない 0 件\n");
+}
+
+#[test]
+fn rejects_adding_ignored_columns_in_the_same_change() {
+    let repo = repo_removing_nickname(USER_MODEL, USER_MODEL_IGNORING_NICKNAME);
+
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains(
+            "User (app/models/user.rb:1) の ignored_columns に \"nickname\" を足していますが、まだデプロイされていません。"
+        ),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn rejects_removing_a_column_without_ignored_columns() {
+    let repo = repo_removing_nickname(USER_MODEL, USER_MODEL);
+
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains(
+            "User (app/models/user.rb:1) の ignored_columns に \"nickname\" がありません。"
+        ),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn explains_when_no_model_uses_the_table() {
+    let repo = repo_removing_nickname(
+        "class Post < ApplicationRecord\nend\n",
+        "class Post < ApplicationRecord\nend\n",
+    );
+
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout
+            .contains("テーブル users を使うモデルが見つからなかったので"),
+        "{}",
+        out.stdout
+    );
+}

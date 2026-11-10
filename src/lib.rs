@@ -5,6 +5,8 @@
 
 pub mod diff;
 pub mod git;
+pub mod models;
 pub mod report;
+mod ruby;
 pub mod rules;
 pub mod schema;
