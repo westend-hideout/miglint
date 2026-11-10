@@ -4,6 +4,7 @@
 //! → 操作ごとに危険かを判定する(`rules`) → 結果を出す(`report`)。
 
 pub mod diff;
+pub mod git;
 pub mod report;
 pub mod rules;
 pub mod schema;
