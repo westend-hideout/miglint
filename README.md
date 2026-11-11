@@ -46,8 +46,25 @@ $ miglint --old a.rb b.rb      # git を使わず、ファイル同士で比べ�
 - `abstract_class` のクラスは対象外。同じテーブルを使うモデルが複数あれば、すべてで確かめる
 - まだ扱わないもの: `table_name_prefix`、engine や packs の中のモデル(`app/models` 以外)
 
+### 結果を止める
+
+承知の上で危険な操作をするときは、リポジトリの根の `.miglint.yml` に書いて、結果を 1 つずつ止める。
+
+```yaml
+ignore:
+  - rule: remove-column
+    target: users.nickname
+    reason: 管理画面でしか使っておらず、デプロイ中のエラーを許容する
+```
+
+- `target` は、カラムなら `テーブル.カラム`、テーブルなら `テーブル`、インデックスなら `テーブル.インデックスの名前`(名前がなければカラムを `,` でつないだもの)。各結果に「止めるときの target」として表示される
+- `reason` は必須。なぜ止めたかがレビューで見えるようにするため
+- 規則の ID の書き間違い、知らない項目、`reason` の書き忘れは、終了コード 2 で止める
+- `unknown-change`(読めない文)は止められない。人の目で確かめる
+- 止めた件数は、最後の行に「設定で止めた N 件」と出る
+- `--config <FILE>` で別の場所の設定ファイルを使える
+- Schemafile にコメントで書く方式は作っていない。カラムの削除では消した行が変更後のファイルにないので、コメントを置く場所がないため
 - 主な使い方は CI(確実に止める)。手元は早く気付くため
-- 承知の上で危険な操作をする場合に備えて、警告を止める仕組み(コメントや設定ファイル)を用意する
 
 ## 判定の考え方
 
@@ -68,7 +85,7 @@ $ miglint --old a.rb b.rb      # git を使わず、ファイル同士で比べ�
 本番の版を、リポジトリの設定ファイルに書いてもらう。
 
 ```yaml
-# .miglint.yml(形は未定)
+# .miglint.yml(database と large_tables はまだ読まない。今読めるのは ignore だけ)
 database:
   engine: aurora-mysql
   version: "3.08"
@@ -114,24 +131,25 @@ Rails の DSL を DB なしで読み、MySQL(Aurora)まで扱うものは見つ�
 
 - 本命は **gem**。中身はビルド済みの Rust のバイナリにする(rubric と同じ形)。Rails の人は Gemfile に書いて `bundle exec miglint` で使える
 - crates.io(`cargo install`)と GitHub Releases も出す。Homebrew の tap は後で
-- 名前の確認: GitHub と RubyGems では空いていた(GitHub に ★1 の同名が 1 つ)。**crates.io はまだ確かめていない**
+- 名前の確認: GitHub、RubyGems、crates.io で空いていた(GitHub に ★1 の同名が 1 つ。2026-11-11 に確認)
 
 ## 次にやること
 
-1. **Rust を入れる**: `mise use -g rust`。入れたら `cargo search miglint` で crates.io の名前を確かめる
-2. **業務のスキーマ管理のツールを確かめる**: 業務では Rails のマイグレーションではなく、スキーマのファイル(`schema.rb` か `Schemafile`)の差分で適用するツールを使っている。Ridgepole を別の名前で使っている可能性が高い。業務のリポジトリで次を流して確かめる。最初に対応する入力がこれで決まる
+できたもの: スキーマのファイルの比較と規則 9 個(PR #1)、git の分岐点との比較(PR #2)、ignored_columns の検査(PR #3)、設定ファイルで結果を止める(PR #4)。
+
+残り(上ほど優先):
+
+1. **業務で試す**: 業務のスキーマ管理のツールが何かを確かめ(Ridgepole を別の名前で使っている可能性が高い)、実際の Schemafile で流してみる。読めない書き方があれば足す
 
    ```
    rg -n "ridgepole|sqldef|mysqldef|skeema|atlas" Gemfile Gemfile.lock lib/tasks bin Makefile .github
    ```
 
    あわせて、Schemafile とアプリ(`app/models`)が同じリポジトリにあるかも確かめる。別なら `ignored_columns` の検査はできない
-3. **業務の DB の版を確かめる**: Aurora MySQL のはず。`SELECT AURORA_VERSION();`
-4. **設計を決める**(design-advisor の手順で、戻せないものから)
-   - 共通の Operation の形
-   - gem での配り方(プラットフォームごとの gem にバイナリを入れる)
-   - 設定ファイルの形と名前
-5. **MVP**: 入力は業務のツールだけ、DB は Aurora MySQL だけ、規則は 3〜5 個(目玉は `ignored_columns`)、出力は端末と GitHub の注釈
+2. **`--format github`**: CI で PR の差分の行に注釈を付ける
+3. **DB の版の設定と B 区分の規則**: `.miglint.yml` の `database`。業務の版は `SELECT AURORA_VERSION();` で確かめる。規則は MySQL の一次資料で確かめてから書く
+4. **読める書き方を増やす**: `add_foreign_key`、`t.check_constraint` など
+5. **gem で配る**: プラットフォームごとの gem にビルド済みのバイナリを入れる。あわせて CI(GitHub Actions)で test と clippy を流す
 
 ## 未決のこと
 

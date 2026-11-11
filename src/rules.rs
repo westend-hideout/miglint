@@ -11,6 +11,19 @@ use crate::diff::{Operation, Side};
 use crate::models::IgnoredStatus;
 use crate::schema::Column;
 
+/// すべての規則の ID。設定ファイルの書き間違いを見つけるのに使う。
+pub const RULES: [&str; 9] = [
+    "remove-column",
+    "rename-column",
+    "rename-table",
+    "narrow-column",
+    "drop-table",
+    "change-column-type",
+    "add-not-null",
+    "add-index",
+    "unknown-change",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     /// 止めるべきもの。終了コードを 1 にする。
@@ -25,6 +38,8 @@ pub enum Severity {
 pub struct Finding {
     pub rule: &'static str,
     pub severity: Severity,
+    /// 設定ファイルで止めるときの対象(`users.nickname` など)。`None` なら止められない。
+    pub target: Option<String>,
     pub title: String,
     pub help: String,
     pub side: Side,
@@ -49,9 +64,11 @@ fn check_one(
     ignored_status: &impl Fn(&str, &str) -> IgnoredStatus,
 ) -> Option<Finding> {
     let (side, line) = operation.location();
+    let target = operation.target();
     let finding = |rule, severity, title: String, help: String| Finding {
         rule,
         severity,
+        target: target.clone(),
         title,
         help,
         side,

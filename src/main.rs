@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
+use miglint::config::{self, Config};
 use miglint::git::Repo;
 use miglint::models::{IgnoredStatus, Model, ignored_status, parse_models};
 use miglint::report::{Paths, render};
@@ -31,6 +32,11 @@ struct Cli {
     /// 比べる相手を、git ではなくファイルで渡す
     #[arg(long)]
     old: Option<PathBuf>,
+
+    /// 設定ファイル。省略すると、git のリポジトリの根(--old のときは今いるディレクトリ)の .miglint.yml を使う。
+    /// なければ何も止めない
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -94,10 +100,23 @@ fn run(cli: &Cli) -> Result<bool> {
                 .unwrap_or_default()
         }),
     });
+
+    // 設定ファイルは、git で比べるならリポジトリの根、そうでなければ今いるディレクトリから探す
+    let config_path = match (&cli.config, &git_base) {
+        (Some(path), _) => path.clone(),
+        (None, Some((repo, _))) => repo.root().join(config::FILE_NAME),
+        (None, None) => PathBuf::from(config::FILE_NAME),
+    };
+    let config = Config::load(&config_path)?;
+    let (suppressed, findings): (Vec<_>, Vec<_>) = findings
+        .into_iter()
+        .partition(|finding| config.ignores(finding));
+
     print!(
         "{}",
         render(
             &findings,
+            suppressed.len(),
             &Paths {
                 old: &old_label,
                 new: &new_label

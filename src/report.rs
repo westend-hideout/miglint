@@ -11,8 +11,8 @@ pub struct Paths<'a> {
     pub new: &'a str,
 }
 
-/// 結果を rustc に似た形の文字列にする。
-pub fn render(findings: &[Finding], paths: &Paths<'_>) -> String {
+/// 結果を rustc に似た形の文字列にする。`suppressed` は設定ファイルで止めた件数。
+pub fn render(findings: &[Finding], suppressed: usize, paths: &Paths<'_>) -> String {
     let mut out = String::new();
     let mut sorted: Vec<_> = findings.iter().collect();
     sorted.sort_by_key(|finding| finding.severity);
@@ -32,6 +32,9 @@ pub fn render(findings: &[Finding], paths: &Paths<'_>) -> String {
         for line in finding.help.lines() {
             let _ = writeln!(out, "   = {line}");
         }
+        if let Some(target) = &finding.target {
+            let _ = writeln!(out, "   = 止めるときの target: {target}");
+        }
         out.push('\n');
     }
 
@@ -41,13 +44,17 @@ pub fn render(findings: &[Finding], paths: &Paths<'_>) -> String {
             .filter(|finding| finding.severity == severity)
             .count()
     };
-    let _ = writeln!(
+    let _ = write!(
         out,
         "エラー {} 件、警告 {} 件、判定できない {} 件",
         count(Severity::Error),
         count(Severity::Warning),
         count(Severity::Unknown)
     );
+    if suppressed > 0 {
+        let _ = write!(out, "(設定で止めた {suppressed} 件)");
+    }
+    out.push('\n');
     out
 }
 
@@ -61,6 +68,7 @@ mod tests {
             Finding {
                 rule: "add-index",
                 severity: Severity::Warning,
+                target: None,
                 title: "警告".into(),
                 help: "1 行目\n2 行目".into(),
                 side: Side::New,
@@ -69,6 +77,7 @@ mod tests {
             Finding {
                 rule: "remove-column",
                 severity: Severity::Error,
+                target: Some("users.nickname".into()),
                 title: "エラー".into(),
                 help: "説明".into(),
                 side: Side::Old,
@@ -77,6 +86,7 @@ mod tests {
         ];
         let out = render(
             &findings,
+            2,
             &Paths {
                 old: "a/Schemafile",
                 new: "b/Schemafile",
@@ -84,9 +94,9 @@ mod tests {
         );
         assert_eq!(
             out,
-            "error[remove-column]: エラー\n  --> a/Schemafile:3\n   = 説明\n\n\
+            "error[remove-column]: エラー\n  --> a/Schemafile:3\n   = 説明\n   = 止めるときの target: users.nickname\n\n\
              warning[add-index]: 警告\n  --> b/Schemafile:5\n   = 1 行目\n   = 2 行目\n\n\
-             エラー 1 件、警告 1 件、判定できない 0 件\n"
+             エラー 1 件、警告 1 件、判定できない 0 件(設定で止めた 2 件)\n"
         );
     }
 }

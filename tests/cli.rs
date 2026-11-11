@@ -321,3 +321,54 @@ fn explains_when_no_model_uses_the_table() {
         out.stdout
     );
 }
+
+// ---- 設定ファイルで結果を止める ----
+
+#[test]
+fn suppresses_findings_listed_in_the_config() {
+    let repo = repo_removing_nickname(USER_MODEL, USER_MODEL);
+    repo.write(
+        ".miglint.yml",
+        "ignore:\n  - rule: remove-column\n    target: users.nickname\n    reason: 管理画面でしか使っていない\n",
+    );
+
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        out.stdout,
+        "エラー 0 件、警告 0 件、判定できない 0 件(設定で止めた 1 件)\n"
+    );
+}
+
+#[test]
+fn shows_the_target_to_write_in_the_config() {
+    let repo = repo_removing_nickname(USER_MODEL, USER_MODEL);
+
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+
+    assert!(
+        out.stdout
+            .contains("   = 止めるときの target: users.nickname\n"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn rejects_a_broken_config() {
+    let repo = repo_removing_nickname(USER_MODEL, USER_MODEL);
+    repo.write(
+        ".miglint.yml",
+        "ignore:\n  - rule: remove-column\n    target: users.nickname\n",
+    );
+
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+
+    assert_eq!(out.code, Some(2));
+    assert!(
+        out.stderr.contains(".miglint.yml の設定が正しくありません"),
+        "{}",
+        out.stderr
+    );
+}

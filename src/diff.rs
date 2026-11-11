@@ -65,6 +65,25 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// 設定ファイルで止めるときに指定する対象。カラムなら `テーブル.カラム`、テーブルなら `テーブル`、
+    /// インデックスなら `テーブル.インデックスの鍵`(名前、なければカラムを `,` でつないだもの)。
+    /// 読めなかった文は対象を決められないので `None`(止められない)。
+    pub fn target(&self) -> Option<String> {
+        match self {
+            Self::CreateTable { table, .. } | Self::DropTable { table, .. } => Some(table.clone()),
+            Self::RenameTable { from, .. } => Some(from.clone()),
+            Self::AddColumn { table, column } | Self::RemoveColumn { table, column } => {
+                Some(format!("{table}.{}", column.name))
+            }
+            Self::RenameColumn { table, from, .. } => Some(format!("{table}.{from}")),
+            Self::ChangeColumn { table, after, .. } => Some(format!("{table}.{}", after.name)),
+            Self::AddIndex { table, index } | Self::RemoveIndex { table, index } => {
+                Some(format!("{table}.{}", index.key()))
+            }
+            Self::UnknownChange { .. } => None,
+        }
+    }
+
     /// 結果を出すときに指す場所。
     pub fn location(&self) -> (Side, usize) {
         match self {
