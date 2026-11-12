@@ -44,6 +44,8 @@ pub struct Finding {
     pub help: String,
     pub side: Side,
     pub line: usize,
+    /// 変更後のファイルで指す行。PR の差分に注釈を付けるときに使う。`None` ならファイル全体。
+    pub new_line: Option<usize>,
 }
 
 /// 操作の並びを判定する。
@@ -65,6 +67,7 @@ fn check_one(
 ) -> Option<Finding> {
     let (side, line) = operation.location();
     let target = operation.target();
+    let new_line = operation.new_line();
     let finding = |rule, severity, title: String, help: String| Finding {
         rule,
         severity,
@@ -73,10 +76,11 @@ fn check_one(
         help,
         side,
         line,
+        new_line,
     };
 
     match operation {
-        Operation::RemoveColumn { table, column } => {
+        Operation::RemoveColumn { table, column, .. } => {
             let name = &column.name;
             let reason = "動いているアプリは起動時のカラムの一覧を覚えているため、カラムだけが先に消えると INSERT などが失敗します。";
             let help = match ignored_status(table, name) {

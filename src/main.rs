@@ -2,12 +2,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 use miglint::config::{self, Config};
 use miglint::git::Repo;
 use miglint::models::{IgnoredStatus, Model, ignored_status, parse_models};
-use miglint::report::{Paths, render};
+use miglint::report::{Paths, render, render_github};
 use miglint::rules::Severity;
 use miglint::schema::Schema;
 use miglint::{diff, rules, schema};
@@ -37,6 +37,18 @@ struct Cli {
     /// なければ何も止めない
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// 結果の出し方。github は GitHub Actions で PR の差分に注釈を付ける
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    format: Format,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    /// 端末向け
+    Text,
+    /// GitHub Actions のワークフローコマンド(注釈)
+    Github,
 }
 
 fn main() -> ExitCode {
@@ -112,17 +124,25 @@ fn run(cli: &Cli) -> Result<bool> {
         .into_iter()
         .partition(|finding| config.ignores(finding));
 
-    print!(
-        "{}",
-        render(
+    let output = match cli.format {
+        Format::Text => render(
             &findings,
             suppressed.len(),
             &Paths {
                 old: &old_label,
-                new: &new_label
-            }
-        )
-    );
+                new: &new_label,
+            },
+        ),
+        Format::Github => {
+            // 注釈のパスはリポジトリの根から。git を使わないときは渡されたパスのまま
+            let new_path = match &git_base {
+                Some((repo, _)) => repo.relative(&path)?,
+                None => new_label.clone(),
+            };
+            render_github(&findings, suppressed.len(), &new_path)
+        }
+    };
+    print!("{output}");
     Ok(findings
         .iter()
         .any(|finding| finding.severity == Severity::Error))

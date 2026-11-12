@@ -37,7 +37,10 @@ pub enum Operation {
     },
     RemoveColumn {
         table: String,
+        /// 消したカラム(行は変更前のファイルのもの)。
         column: Column,
+        /// 変更後のファイルでの、そのテーブルの `create_table` の行。消した行は変更後にないので、代わりに指す。
+        table_line: usize,
     },
     RenameColumn {
         table: String,
@@ -55,7 +58,10 @@ pub enum Operation {
     },
     RemoveIndex {
         table: String,
+        /// 消したインデックス(行は変更前のファイルのもの)。
         index: Index,
+        /// 変更後のファイルでの、そのテーブルの `create_table` の行。
+        table_line: usize,
     },
     /// 読めなかった文が増えた・減った。中身が分からないので、変わったことだけを伝える。
     UnknownChange {
@@ -72,12 +78,12 @@ impl Operation {
         match self {
             Self::CreateTable { table, .. } | Self::DropTable { table, .. } => Some(table.clone()),
             Self::RenameTable { from, .. } => Some(from.clone()),
-            Self::AddColumn { table, column } | Self::RemoveColumn { table, column } => {
+            Self::AddColumn { table, column } | Self::RemoveColumn { table, column, .. } => {
                 Some(format!("{table}.{}", column.name))
             }
             Self::RenameColumn { table, from, .. } => Some(format!("{table}.{from}")),
             Self::ChangeColumn { table, after, .. } => Some(format!("{table}.{}", after.name)),
-            Self::AddIndex { table, index } | Self::RemoveIndex { table, index } => {
+            Self::AddIndex { table, index } | Self::RemoveIndex { table, index, .. } => {
                 Some(format!("{table}.{}", index.key()))
             }
             Self::UnknownChange { .. } => None,
@@ -97,6 +103,22 @@ impl Operation {
             Self::AddIndex { index, .. } => (Side::New, index.line),
             Self::RemoveIndex { index, .. } => (Side::Old, index.line),
             Self::UnknownChange { unknown, side } => (*side, unknown.line),
+        }
+    }
+
+    /// 変更後のファイルで指す行。PR の差分に注釈を付けるときに使う。
+    ///
+    /// 変更前の行を指す操作は、その行が変更後のファイルにないので付け替える。
+    /// カラムやインデックスの削除はテーブルの行、テーブルの削除など付け替え先がないものは `None`(ファイル全体)。
+    pub fn new_line(&self) -> Option<usize> {
+        match self {
+            Self::RemoveColumn { table_line, .. } | Self::RemoveIndex { table_line, .. } => {
+                Some(*table_line)
+            }
+            _ => match self.location() {
+                (Side::New, line) => Some(line),
+                (Side::Old, _) => None,
+            },
         }
     }
 }
@@ -190,6 +212,7 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
             operations.push(Operation::RemoveColumn {
                 table: table.clone(),
                 column: old_column.clone(),
+                table_line: new.line,
             });
         }
     }
@@ -216,6 +239,7 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
             operations.push(Operation::RemoveIndex {
                 table: table.clone(),
                 index: old_index.clone(),
+                table_line: new.line,
             });
         }
     }
@@ -267,7 +291,7 @@ mod tests {
                 Operation::AddColumn { table, column } => {
                     format!("add_column {table}.{}", column.name)
                 }
-                Operation::RemoveColumn { table, column } => {
+                Operation::RemoveColumn { table, column, .. } => {
                     format!("remove_column {table}.{}", column.name)
                 }
                 Operation::RenameColumn {
@@ -283,7 +307,7 @@ mod tests {
                 Operation::AddIndex { table, index } => {
                     format!("add_index {table} {}", index.key())
                 }
-                Operation::RemoveIndex { table, index } => {
+                Operation::RemoveIndex { table, index, .. } => {
                     format!("remove_index {table} {}", index.key())
                 }
                 Operation::UnknownChange { unknown, side } => {
