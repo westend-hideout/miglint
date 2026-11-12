@@ -27,7 +27,25 @@ $ miglint --old a.rb b.rb      # git を使わず、ファイル同士で比べ�
 - 終了コード: 0 = エラーなし(警告と「判定できない」だけなら 0)、1 = エラーあり、2 = ファイルを読めない・git の操作に失敗した
 - `--base` は指定した ref そのものではなく、HEAD との分岐点と比べる。ブランチを切った後に base 側に入った変更を、取り消しとして数えないため
 - 分岐点にスキーマのファイルがなければ、空のスキーマから作ったものとして扱う
-- PR に注釈を付ける `--format github` はまだない
+### CI(GitHub Actions)で使う
+
+`--format github` で、PR の差分の行に注釈を付ける。
+
+```yaml
+on: pull_request
+jobs:
+  miglint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 分岐点を求めるため、履歴をすべて取る
+      # miglint を入れる手順は、配り方(gem など)ができたら書く
+      - run: miglint --base ${{ github.event.pull_request.base.sha }} --format github
+```
+
+- 注釈は変更後のファイルにしか付けられないので、消したカラムやインデックスはそのテーブルの `create_table` の行に、消したテーブルはファイル全体に付ける
+- エラーは `::error`、警告は `::warning`、判定できないものは `::notice` になる。最後に端末向けと同じまとめの行を出す
 
 ### カラムの削除と ignored_columns
 
@@ -135,7 +153,7 @@ Rails の DSL を DB なしで読み、MySQL(Aurora)まで扱うものは見つ�
 
 ## 次にやること
 
-できたもの: スキーマのファイルの比較と規則 9 個(PR #1)、git の分岐点との比較(PR #2)、ignored_columns の検査(PR #3)、設定ファイルで結果を止める(PR #4)。
+できたもの: スキーマのファイルの比較と規則 9 個(PR #1)、git の分岐点との比較(PR #2)、ignored_columns の検査(PR #3)、設定ファイルで結果を止める(PR #4)、`--format github`(PR #5)。
 
 残り(上ほど優先):
 
@@ -146,10 +164,9 @@ Rails の DSL を DB なしで読み、MySQL(Aurora)まで扱うものは見つ�
    ```
 
    あわせて、Schemafile とアプリ(`app/models`)が同じリポジトリにあるかも確かめる。別なら `ignored_columns` の検査はできない
-2. **`--format github`**: CI で PR の差分の行に注釈を付ける
-3. **DB の版の設定と B 区分の規則**: `.miglint.yml` の `database`。業務の版は `SELECT AURORA_VERSION();` で確かめる。規則は MySQL の一次資料で確かめてから書く
-4. **読める書き方を増やす**: `add_foreign_key`、`t.check_constraint` など
-5. **gem で配る**: プラットフォームごとの gem にビルド済みのバイナリを入れる。あわせて CI(GitHub Actions)で test と clippy を流す
+2. **DB の版の設定と B 区分の規則**: `.miglint.yml` の `database`。業務の版は `SELECT AURORA_VERSION();` で確かめる。規則は MySQL の一次資料で確かめてから書く
+3. **読める書き方を増やす**: `add_foreign_key`、`t.check_constraint` など
+4. **gem で配る**: プラットフォームごとの gem にビルド済みのバイナリを入れる。あわせて CI(GitHub Actions)で test と clippy を流す
 
 ## 未決のこと
 

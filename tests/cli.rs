@@ -372,3 +372,31 @@ fn rejects_a_broken_config() {
         out.stderr
     );
 }
+
+// ---- --format github ----
+
+#[test]
+fn annotates_removed_columns_on_the_table_line_of_the_new_file() {
+    let repo = repo_removing_nickname(USER_MODEL, USER_MODEL);
+
+    // サブディレクトリから動かしても、注釈のパスはリポジトリの根から
+    let out = miglint_in(
+        &repo.path().join("db"),
+        &["Schemafile", "--base", "main", "--format", "github"],
+    );
+
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.starts_with(
+            "::error file=db/Schemafile,line=1,title=miglint remove-column%3A users.nickname を削除しています::"
+        ),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout
+            .ends_with("エラー 1 件、警告 0 件、判定できない 0 件\n"),
+        "{}",
+        out.stdout
+    );
+}

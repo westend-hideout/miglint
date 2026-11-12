@@ -103,6 +103,7 @@ mod tests {
             help: String::new(),
             side: Side::New,
             line: 1,
+            new_line: None,
         }
     }
 
