@@ -44,6 +44,16 @@ pub(crate) fn hash_entries<'pr>(node: &Node<'pr>) -> Option<BTreeMap<String, Nod
     Some(entries)
 }
 
+/// `-> { "CURRENT_TIMESTAMP" }` のように、文字列 1 つだけを返すラムダの、その文字列。
+pub(crate) fn lambda_string(node: &Node<'_>) -> Option<String> {
+    let body = node.as_lambda_node()?.body()?;
+    let statements: Vec<_> = body.as_statements_node()?.body().iter().collect();
+    match statements.as_slice() {
+        [statement] => string_value(statement),
+        _ => None,
+    }
+}
+
 /// `do ... end` の中の文。ブロックがなければ `None`、中身が空なら空の `Vec`。
 pub(crate) fn block_statements<'pr>(call: &CallNode<'pr>) -> Option<Vec<Node<'pr>>> {
     let block = call.block()?.as_block_node()?;
