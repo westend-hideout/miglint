@@ -1,35 +1,40 @@
 # miglint
 
-Rails のスキーマ変更を、**DB に接続せずに**静的に検査する linter。Rust で作り、gem として配る。
+English | [日本語](README.ja.md)
 
-> まだ設計の段階で、コードはない。この README は「何を目指すか」と「次に何から始めるか」のメモを兼ねる。
+A linter that statically checks Rails schema changes **without connecting to a database**. Written in Rust and distributed as a gem.
 
-## 目指すもの
+> This project is still early. This README doubles as a note on "what we're aiming for" and "what to do next".
+>
+> CLI messages are currently in Japanese only. Message examples below are shown in English with the actual Japanese text in parentheses.
 
-strong_migrations のように危険なスキーマ変更を止めたい。ただし次の点で違うものにする。
+## Goals
 
-- **DB につながない**: 差分(コード)だけで判定する。同じ差分なら、いつ誰が流しても同じ結果になる。CI に DB の認証情報を渡さなくてよい。数秒で終わる
-- **マイグレーションを実行しない**: strong_migrations はマイグレーションの実行中に検出するので、Ridgepole のような「スキーマの差分で適用する」ツールでは使えない。miglint はファイルを読むだけなので、どちらにも対応できる
-- **Rails に特化する**: 守備範囲を狭めて、確実に判定できるものだけを扱う。他のフレームワークや DB を網羅することは目指さない
-- **コードまで見る**: 例えばカラムを消すときに、モデルの `ignored_columns` が**デプロイ済みか**(PR の元のブランチにあるか)まで確かめる。同じ PR で足しただけなら危険と判定する
+Like strong_migrations, miglint aims to stop dangerous schema changes. It differs in the following ways:
 
-### 想定する使い方
+- **No database connection**: decisions are made from the diff (code) alone. The same diff always gives the same result, no matter who runs it or when. CI doesn't need database credentials. It finishes in seconds
+- **Doesn't run migrations**: strong_migrations detects problems while migrations run, so it can't be used with tools like Ridgepole that apply schema diffs. miglint only reads files, so it works with both
+- **Rails-specific**: it keeps a narrow scope and handles only what it can judge reliably. Covering other frameworks or databases is not a goal
+- **Looks at application code too**: for example, when a column is removed, it checks whether the model's `ignored_columns` is **already deployed** (exists on the PR's base branch). If it was only added in the same PR, the change is considered dangerous
 
-同じ CLI を手元と CI の両方で使う。
+### Intended usage
+
+The same CLI is used both locally and in CI.
 
 ```
-$ miglint                      # 手元: origin の既定のブランチとの分岐点と、作業中のファイルを比べる
-$ miglint db/schema.rb         # ファイルを指定する(省略すると Schemafile → db/Schemafile → db/schema.rb の順に探す)
-$ miglint --base <sha>         # CI: PR の元(<sha> と HEAD の分岐点)と比べる。問題があれば終了コード 1
-$ miglint --old a.rb b.rb      # git を使わず、ファイル同士で比べる
+$ miglint                      # Local: compare working files against the merge base with origin's default branch
+$ miglint db/schema.rb         # Specify a file (if omitted, looks for Schemafile → db/Schemafile → db/schema.rb in that order)
+$ miglint --base <sha>         # CI: compare against the PR base (merge base of <sha> and HEAD). Exits with 1 on problems
+$ miglint --old a.rb b.rb      # Compare two files directly, without git
 ```
 
-- 終了コード: 0 = エラーなし(警告と「判定できない」だけなら 0)、1 = エラーあり、2 = ファイルを読めない・git の操作に失敗した
-- `--base` は指定した ref そのものではなく、HEAD との分岐点と比べる。ブランチを切った後に base 側に入った変更を、取り消しとして数えないため
-- 分岐点にスキーマのファイルがなければ、空のスキーマから作ったものとして扱う
-### CI(GitHub Actions)で使う
+- Exit codes: 0 = no errors (0 even if there are only warnings and "undecidable" results), 1 = errors found, 2 = a file couldn't be read or a git operation failed
+- `--base` compares against the merge base with HEAD, not the given ref itself, so that changes merged into the base after branching aren't counted as reverts
+- If the schema file doesn't exist at the merge base, it is treated as created from an empty schema
 
-`--format github` で、PR の差分の行に注釈を付ける。
+### Using in CI (GitHub Actions)
+
+`--format github` annotates lines in the PR diff.
 
 ```yaml
 on: pull_request
@@ -39,137 +44,137 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # 分岐点を求めるため、履歴をすべて取る
-      # miglint を入れる手順は、配り方(gem など)ができたら書く
+          fetch-depth: 0 # fetch full history to find the merge base
+      # Installation steps will be added once distribution (gem, etc.) is ready
       - run: miglint --base ${{ github.event.pull_request.base.sha }} --format github
 ```
 
-- 注釈は変更後のファイルにしか付けられないので、消したカラムやインデックスはそのテーブルの `create_table` の行に、消したテーブルはファイル全体に付ける
-- エラーは `::error`、警告は `::warning`、判定できないものは `::notice` になる。最後に端末向けと同じまとめの行を出す
+- Annotations can only be attached to the changed file, so removed columns and indexes are annotated on the table's `create_table` line, and removed tables on the whole file
+- Errors become `::error`, warnings `::warning`, and undecidable results `::notice`. A summary line, same as the terminal output, is printed at the end
 
-### カラムの削除と ignored_columns
+### Column removal and ignored_columns
 
-カラムの削除を見つけたら、そのテーブルを使うモデルを `app/models` から探し、分岐点(デプロイ済み)の時点のモデルの `ignored_columns` にそのカラムがあるかを確かめる。
+When a column removal is found, miglint finds the models using that table in `app/models` and checks whether the column is in the model's `ignored_columns` at the merge base (i.e. already deployed).
 
-| 状態 | 結果 |
+| State | Result |
 |---|---|
-| 分岐点のモデルにある | 報告しない |
-| この変更で足しただけ | エラー(ignored_columns の変更だけを先にデプロイする) |
-| どこにもない | エラー |
-| 動的に組み立てていて読めない | エラー(確かめられない) |
-| モデルが見つからない、`--old` で比べている | エラー(案内だけ) |
+| Present in the model at the merge base | Not reported |
+| Only added in this change | Error (deploy the `ignored_columns` change first) |
+| Not present anywhere | Error |
+| Built dynamically and can't be read | Error (can't be verified) |
+| Model not found, or comparing with `--old` | Error (guidance only) |
 
-- 読める書き方: `self.ignored_columns = [...]`、`self.ignored_columns += [...]`(`%w[]`、`%i[]`、`.freeze` 付きも可)
-- モデルの探し方: `self.table_name` があればそれを使い、なければクラス名から Rails の規則で推測する(よく使う規則だけを真似ている)。外れる場合は `self.table_name` を書けば見つけられる
-- `abstract_class` のクラスは対象外。同じテーブルを使うモデルが複数あれば、すべてで確かめる
-- まだ扱わないもの: `table_name_prefix`、engine や packs の中のモデル(`app/models` 以外)
+- Supported forms: `self.ignored_columns = [...]`, `self.ignored_columns += [...]` (also with `%w[]`, `%i[]`, and `.freeze`)
+- How models are found: uses `self.table_name` if present, otherwise infers the table from the class name using Rails conventions (only the common ones are imitated). If inference fails, add `self.table_name` so the model can be found
+- `abstract_class` classes are skipped. If multiple models use the same table, all of them are checked
+- Not yet supported: `table_name_prefix`, models inside engines or packs (outside `app/models`)
 
-### 結果を止める
+### Suppressing results
 
-承知の上で危険な操作をするときは、リポジトリの根の `.miglint.yml` に書いて、結果を 1 つずつ止める。
+When you intentionally make a dangerous change, suppress individual results in `.miglint.yml` at the repository root.
 
 ```yaml
 ignore:
   - rule: remove-column
     target: users.nickname
-    reason: 管理画面でしか使っておらず、デプロイ中のエラーを許容する
+    reason: Only used in the admin panel; errors during deploy are acceptable
 ```
 
-- `target` は、カラムなら `テーブル.カラム`、テーブルなら `テーブル`、インデックスなら `テーブル.インデックスの名前`(名前がなければカラムを `,` でつないだもの)。各結果に「止めるときの target」として表示される
-- `reason` は必須。なぜ止めたかがレビューで見えるようにするため
-- 規則の ID の書き間違い、知らない項目、`reason` の書き忘れは、終了コード 2 で止める
-- `unknown-change`(読めない文)は止められない。人の目で確かめる
-- 止めた件数は、最後の行に「設定で止めた N 件」と出る
-- `--config <FILE>` で別の場所の設定ファイルを使える
-- Schemafile にコメントで書く方式は作っていない。カラムの削除では消した行が変更後のファイルにないので、コメントを置く場所がないため
-- 主な使い方は CI(確実に止める)。手元は早く気付くため
+- `target` is `table.column` for columns, `table` for tables, and `table.index_name` for indexes (columns joined by `,` if the index has no name). Each result shows it as "target to suppress" (`止めるときの target`)
+- `reason` is required, so that the reason for suppression is visible in review
+- Typos in rule IDs, unknown keys, and missing `reason` stop with exit code 2
+- `unknown-change` (statements that can't be parsed) can't be suppressed. Check them by eye
+- The number of suppressed results is shown on the last line as "N suppressed by config" (`設定で止めた N 件`)
+- `--config <FILE>` uses a config file at another location
+- Suppression via comments in the Schemafile is not supported: for column removals, the removed line no longer exists in the changed file, so there's nowhere to put the comment
+- The main use case is CI (to block reliably). Running locally is for noticing early
 
-## 判定の考え方
+## How decisions are made
 
-規則を 3 つに分ける。
+Rules fall into three categories.
 
-| 区分 | 例 | 判定 | 出し方 |
+| Category | Examples | Decision | Reported as |
 |---|---|---|---|
-| A. データの量に関係なく危険 | `ignored_columns` なしでのカラムの削除・名前の変更、テーブル名の変更、型を狭める変更、ALTER の前に `lock_wait_timeout` を短くしていない | 確実 | エラー |
-| B. DB の版で決まる | カラムの追加が INSTANT で済むか、型の変更でテーブルを作り直すか | 設定の版で確実 | エラーまたは警告 |
-| C. データの量で決まる | インデックスの追加、テーブルを作り直す ALTER、`update_all` などのデータの書き換え | 「危険かもしれない」まで | 警告+行数の確かめ方(SQL)を示す |
+| A. Dangerous regardless of data size | Removing or renaming a column without `ignored_columns`, renaming a table, narrowing a type, not shortening `lock_wait_timeout` before ALTER | Certain | Error |
+| B. Depends on DB version | Whether adding a column can be INSTANT, whether a type change rebuilds the table | Certain, given the configured version | Error or warning |
+| C. Depends on data size | Adding an index, ALTERs that rebuild the table, data rewrites such as `update_all` | Only "may be dangerous" | Warning + how to check the row count (SQL) |
 
-- 大きいと分かっているテーブルは設定の `large_tables` に書けば、C をエラーにできる
-- テーブルが小さくても、長いトランザクションがメタデータロックを持っていると ALTER で全体が止まる。これは事前には分からないので、A の `lock_wait_timeout` の規則で防ぐ
-- 判定できないもの(`execute` の生の SQL が読めない、ループで操作を組み立てている、など)は黙って通さず、「判定できない」と出す
+- Tables known to be large can be listed in `large_tables` in the config to turn C into errors
+- Even on a small table, an ALTER can block everything if a long transaction holds a metadata lock. This can't be known in advance, so the A-category `lock_wait_timeout` rule guards against it
+- Things that can't be judged (unreadable raw SQL in `execute`, operations built in loops, etc.) are not silently passed; they are reported as "undecidable"
 
-### DB の版
+### DB version
 
-本番の版を、リポジトリの設定ファイルに書いてもらう。
+Users write the production version in the repository's config file.
 
 ```yaml
-# .miglint.yml(database と large_tables はまだ読まない。今読めるのは ignore だけ)
+# .miglint.yml (database and large_tables are not read yet; only ignore is supported for now)
 database:
   engine: aurora-mysql
   version: "3.08"
 large_tables: [orders]
 ```
 
-- 優先順位: 引数 `--db-version` > 設定ファイル > Terraform の `engine_version` > compose.yaml や CI の image
-- compose.yaml などから読んだ版は手元の版で、本番とずれることが多い(手元は本家の `mysql:8.0`、本番は Aurora など)。推測として扱い、出所を必ず表示する
-- 版が分からないときは、対応している中で一番古い版として保守的に判定する
-- `miglint init` で、推測した版から設定ファイルを作れるようにしたい
+- Precedence: `--db-version` argument > config file > Terraform `engine_version` > images in compose.yaml or CI
+- Versions read from compose.yaml etc. are local versions and often differ from production (e.g. upstream `mysql:8.0` locally, Aurora in production). They are treated as guesses and their source is always shown
+- If the version is unknown, decisions are made conservatively using the oldest supported version
+- Planned: `miglint init` to generate a config file from the guessed version
 
-## 対象外にすること
+## Out of scope
 
-- 本番の DB と Schemafile のずれ。これは `ridgepole --dry-run` などに任せる
-- テーブルの行数を DB から取ること。将来 `--database-url` で任意に取りに行く機能を足すかもしれないが、MVP ではやらない
+- Drift between the production DB and the Schemafile. Leave this to `ridgepole --dry-run` and similar tools
+- Fetching table row counts from the DB. An optional `--database-url` may be added in the future, but not in the MVP
 
-## 構成の案
+## Architecture (draft)
 
 ```
-入力                                   共通の中間表現          規則                  出力
-Rails のマイグレーション ─┐                                 ┌ MySQL / Aurora(版ごと)┐
-Ridgepole などの差分 ─────┴─▶ enum Operation { ... } ──▶ ┤                         ├──▶ 端末 / GitHub の注釈
-                                                           └ (PostgreSQL は後で)    ┘
+Input                              Common IR                  Rules                        Output
+Rails migrations ──────────┐                              ┌ MySQL / Aurora (per version) ┐
+Ridgepole-style diffs ─────┴─▶ enum Operation { ... } ──▶ ┤                              ├──▶ Terminal / GitHub annotations
+                                                          └ (PostgreSQL later)           ┘
 ```
 
-- 入力ごとに共通の Operation に変換し、規則は Operation だけを見る。入力を足しても規則は書き直さない
-- Ruby のコードは Prism の Rust バインディング(`ruby-prism` crate)で読む
-- 宣言型(Ridgepole など)は、PR の元と変更後のスキーマのファイルを両方読んで、差分を自分で計算する
-- 作る側で手入れし続ける必要があるもの: Aurora の版と MySQL 8.0 の版の対応表、版ごとに各操作が INSTANT / INPLACE / COPY のどれになるかの表(どちらも一次資料で確かめる)
+- Each input is converted to a common Operation, and rules only look at Operations. Adding an input doesn't require rewriting rules
+- Ruby code is parsed with Prism's Rust bindings (the `ruby-prism` crate)
+- For declarative tools (Ridgepole, etc.), both the PR base and the changed schema files are read and the diff is computed by miglint itself
+- Things that need ongoing maintenance: a mapping table between Aurora versions and MySQL 8.0 versions, and a table of whether each operation is INSTANT / INPLACE / COPY per version (both verified against primary sources)
 
-## 既存のツール(2026-11-10 に調べた範囲)
+## Existing tools (as surveyed on 2026-11-10)
 
-| ツール | 方式 | miglint との違い |
+| Tool | Approach | Difference from miglint |
 |---|---|---|
-| [strong_migrations](https://github.com/ankane/strong_migrations) | マイグレーションの実行中に検出する | Ridgepole などでは使えない |
-| [strong_schema](https://github.com/shoma07/strong_schema) | Ridgepole の apply に組み込む gem | Ruby と DB 接続が要る。★1 |
-| [Squawk](https://github.com/sbdchd/squawk) | SQL を静的に検査する(Rust 製) | PostgreSQL だけ、SQL だけ |
-| [Atlas](https://atlasgo.io/versioned/lint) `migrate lint` | SQL を静的に検査する | v0.38 から有料プランのみ |
+| [strong_migrations](https://github.com/ankane/strong_migrations) | Detects during migration execution | Can't be used with Ridgepole etc. |
+| [strong_schema](https://github.com/shoma07/strong_schema) | Gem hooked into Ridgepole's apply | Requires Ruby and a DB connection. ★1 |
+| [Squawk](https://github.com/sbdchd/squawk) | Statically checks SQL (written in Rust) | PostgreSQL only, SQL only |
+| [Atlas](https://atlasgo.io/versioned/lint) `migrate lint` | Statically checks SQL | Paid plans only since v0.38 |
 
-Rails の DSL を DB なしで読み、MySQL(Aurora)まで扱うものは見つからなかった。調べたのは Web の検索と GitHub の検索だけなので、実装に入る前にもう一度探す。
+No tool was found that reads the Rails DSL without a DB and also handles MySQL (Aurora). The survey only covered web search and GitHub search, so search again before implementation.
 
-## 配り方
+## Distribution
 
-- 本命は **gem**。中身はビルド済みの Rust のバイナリにする(rubric と同じ形)。Rails の人は Gemfile に書いて `bundle exec miglint` で使える
-- crates.io(`cargo install`)と GitHub Releases も出す。Homebrew の tap は後で
-- 名前の確認: GitHub、RubyGems、crates.io で空いていた(GitHub に ★1 の同名が 1 つ。2026-11-11 に確認)
+- The primary target is a **gem** containing a prebuilt Rust binary (same approach as rubric). Rails users can add it to their Gemfile and run `bundle exec miglint`
+- Also publish to crates.io (`cargo install`) and GitHub Releases. A Homebrew tap later
+- Name availability: free on GitHub, RubyGems, and crates.io (one ★1 repository with the same name on GitHub; checked on 2026-11-11)
 
-## 次にやること
+## Next steps
 
-できたもの: スキーマのファイルの比較と規則 9 個(PR #1)、git の分岐点との比較(PR #2)、ignored_columns の検査(PR #3)、設定ファイルで結果を止める(PR #4)、`--format github`(PR #5)。
+Done: schema file comparison and 9 rules (PR #1), comparison against the git merge base (PR #2), `ignored_columns` checks (PR #3), suppressing results via the config file (PR #4), `--format github` (PR #5).
 
-残り(上ほど優先):
+Remaining (highest priority first):
 
-1. **業務で試す**: 業務のスキーマ管理のツールが何かを確かめ(Ridgepole を別の名前で使っている可能性が高い)、実際の Schemafile で流してみる。読めない書き方があれば足す
+1. **Try it at work**: find out which schema management tool is used at work (likely Ridgepole under another name) and run miglint against a real Schemafile. Add support for any unreadable syntax
 
    ```
    rg -n "ridgepole|sqldef|mysqldef|skeema|atlas" Gemfile Gemfile.lock lib/tasks bin Makefile .github
    ```
 
-   あわせて、Schemafile とアプリ(`app/models`)が同じリポジトリにあるかも確かめる。別なら `ignored_columns` の検査はできない
-2. **DB の版の設定と B 区分の規則**: `.miglint.yml` の `database`。業務の版は `SELECT AURORA_VERSION();` で確かめる。規則は MySQL の一次資料で確かめてから書く
-3. **読める書き方を増やす**: `add_foreign_key`、`t.check_constraint` など
-4. **gem で配る**: プラットフォームごとの gem にビルド済みのバイナリを入れる。あわせて CI(GitHub Actions)で test と clippy を流す
+   Also check whether the Schemafile and the app (`app/models`) live in the same repository. If not, `ignored_columns` checks aren't possible
+2. **DB version config and category B rules**: `database` in `.miglint.yml`. Check the version at work with `SELECT AURORA_VERSION();`. Write rules only after verifying them against MySQL's primary documentation
+3. **Support more syntax**: `add_foreign_key`, `t.check_constraint`, etc.
+4. **Distribute as a gem**: ship prebuilt binaries in per-platform gems. Also run tests and clippy in CI (GitHub Actions)
 
-## 未決のこと
+## Open questions
 
-- README とメッセージの言語(OSS として英語にするか)
-- ライセンス
-- 公開の時期(今は非公開)
+- Language of CLI messages (whether to switch to English for OSS). The README defaults to English, with a Japanese version in README.ja.md
+- License
+- When to publish (currently private)
