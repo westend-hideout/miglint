@@ -66,6 +66,9 @@ error[remove-column]: removing column users.nickname
 | `change-column-type` | warning | Changing a column's type |
 | `add-not-null` | warning | Adding `null: false` to an existing column |
 | `add-index` | warning | Adding an index |
+| `wide-index` | warning | Adding a non-unique index with more than three columns (rarely improves performance) |
+| `add-auto-increment-column` | warning | Adding an auto-increment column (`auto_increment: true`) |
+| `add-stored-generated-column` | warning | Adding a stored generated column (`t.virtual ..., stored: true`) |
 | `add-foreign-key` | warning | Adding a foreign key (`t.references ..., foreign_key: true`, `t.foreign_key`, `add_foreign_key`) |
 | `add-check-constraint` | warning | Adding a check constraint (`t.check_constraint`, `add_check_constraint`) |
 | `unknown-change` | undecidable | A statement miglint can't parse was added or removed. Check it by eye |

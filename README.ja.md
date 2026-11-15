@@ -66,6 +66,9 @@ error[remove-column]: removing column users.nickname
 | `change-column-type` | warning | カラムの型の変更 |
 | `add-not-null` | warning | 既存のカラムに `null: false` を付ける |
 | `add-index` | warning | インデックスの追加 |
+| `wide-index` | warning | 列が 4 つ以上の非ユニークのインデックスの追加(性能がよくなることは少ない) |
+| `add-auto-increment-column` | warning | 自動採番の列の追加(`auto_increment: true`) |
+| `add-stored-generated-column` | warning | STORED の生成列の追加(`t.virtual ..., stored: true`) |
 | `add-foreign-key` | warning | 外部キーの追加(`t.references ..., foreign_key: true`、`t.foreign_key`、`add_foreign_key`) |
 | `add-check-constraint` | warning | CHECK 制約の追加(`t.check_constraint`、`add_check_constraint`) |
 | `unknown-change` | 判定できない | miglint が読めない文が増えた・消えた。人の目で確かめる |
