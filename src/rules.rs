@@ -12,7 +12,7 @@ use crate::models::IgnoredStatus;
 use crate::schema::Column;
 
 /// すべての規則の ID。設定ファイルの書き間違いを見つけるのに使う。
-pub const RULES: [&str; 11] = [
+pub const RULES: [&str; 14] = [
     "remove-column",
     "rename-column",
     "rename-table",
@@ -21,6 +21,9 @@ pub const RULES: [&str; 11] = [
     "change-column-type",
     "add-not-null",
     "add-index",
+    "wide-index",
+    "add-auto-increment-column",
+    "add-stored-generated-column",
     "add-foreign-key",
     "add-check-constraint",
     "unknown-change",
@@ -59,26 +62,64 @@ pub fn check(
 ) -> Vec<Finding> {
     operations
         .iter()
-        .filter_map(|operation| check_one(operation, &ignored_status))
+        .flat_map(|operation| {
+            check_one(operation, &ignored_status)
+                .into_iter()
+                .chain(check_index_columns(operation))
+        })
         .collect()
+}
+
+/// 操作の場所と止めるときの対象を付けて、結果を作る。
+fn new_finding(
+    operation: &Operation,
+    rule: &'static str,
+    severity: Severity,
+    title: String,
+    help: String,
+) -> Finding {
+    let (side, line) = operation.location();
+    Finding {
+        rule,
+        severity,
+        target: operation.target(),
+        title,
+        help,
+        side,
+        line,
+        new_line: operation.new_line(),
+    }
+}
+
+/// 列が 4 つ以上の非ユニークのインデックス。危険ではないが、効果が薄いことが多い(strong_migrations の推奨に合わせた)。
+fn check_index_columns(operation: &Operation) -> Option<Finding> {
+    let Operation::AddIndex { table, index } = operation else {
+        return None;
+    };
+    if index.unique || index.columns.len() <= 3 {
+        return None;
+    }
+    Some(new_finding(
+        operation,
+        "wide-index",
+        Severity::Warning,
+        format!(
+            "non-unique index on {table} has {} columns ({})",
+            index.columns.len(),
+            index.columns.join(", ")
+        ),
+        "A non-unique index with more than three columns rarely improves performance.\n\
+         Instead, start the index with the columns that narrow down the results the most."
+            .to_string(),
+    ))
 }
 
 fn check_one(
     operation: &Operation,
     ignored_status: &impl Fn(&str, &str) -> IgnoredStatus,
 ) -> Option<Finding> {
-    let (side, line) = operation.location();
-    let target = operation.target();
-    let new_line = operation.new_line();
-    let finding = |rule, severity, title: String, help: String| Finding {
-        rule,
-        severity,
-        target: target.clone(),
-        title,
-        help,
-        side,
-        line,
-        new_line,
+    let finding = |rule, severity, title: String, help: String| {
+        new_finding(operation, rule, severity, title, help)
     };
 
     match operation {
@@ -174,13 +215,52 @@ fn check_one(
                 check.expression
             ),
         )),
+        Operation::AddColumn { table, column } => check_add_column(table, column, finding),
         // 外部キーと CHECK 制約を外すのは、既存の行を検査しないので扱わない
         Operation::CreateTable { .. }
-        | Operation::AddColumn { .. }
         | Operation::RemoveIndex { .. }
         | Operation::RemoveForeignKey { .. }
         | Operation::RemoveCheckConstraint { .. } => None,
     }
+}
+
+/// 既存のテーブルへのカラムの追加。MySQL で書き込みを止めるものだけを報告する。
+fn check_add_column(
+    table: &str,
+    column: &Column,
+    finding: impl Fn(&'static str, Severity, String, String) -> Finding,
+) -> Option<Finding> {
+    let name = format!("{table}.{}", column.name);
+    let row_count = format!(
+        "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}';"
+    );
+
+    if column.option("auto_increment") == Some("true") {
+        return Some(finding(
+            "add-auto-increment-column",
+            Severity::Warning,
+            format!("adding an auto-increment column {name}"),
+            format!(
+                "MySQL doesn't permit concurrent writes while adding an auto-increment column \
+                 (at least ALGORITHM=INPLACE, LOCK=SHARED is required), so writes are blocked until it finishes. \
+                 Check the approximate row count:\n{row_count}"
+            ),
+        ));
+    }
+
+    if column.type_name == "virtual" && column.option("stored") == Some("true") {
+        return Some(finding(
+            "add-stored-generated-column",
+            Severity::Warning,
+            format!("adding a stored generated column {name}"),
+            format!(
+                "MySQL can't add a STORED generated column in place: it rebuilds the table and blocks writes while it runs. \
+                 A VIRTUAL generated column can be added without rebuilding the table. Check the approximate row count:\n{row_count}"
+            ),
+        ));
+    }
+
+    None
 }
 
 fn check_change_column(
@@ -354,6 +434,66 @@ t.check_constraint "age >= 0", name: "age_check""#,
         );
         assert_eq!(check_sources(&after, &before), []);
         assert_eq!(check_sources("", &after), []);
+    }
+
+    #[test]
+    fn adding_columns_that_block_writes_is_a_warning() {
+        let before = users(r#"t.string "name""#);
+        let with = |line: &str| users(&format!("t.string \"name\"\n{line}"));
+
+        assert_eq!(
+            check_sources(&before, &with(r#"t.integer "seq", auto_increment: true"#)),
+            [("add-auto-increment-column", Severity::Warning)]
+        );
+        assert_eq!(
+            check_sources(
+                &before,
+                &with(r#"t.virtual "name_upper", type: :string, as: "UPPER(name)", stored: true"#)
+            ),
+            [("add-stored-generated-column", Severity::Warning)]
+        );
+        // VIRTUAL の生成列は INSTANT で足せる
+        assert_eq!(
+            check_sources(
+                &before,
+                &with(r#"t.virtual "name_upper", type: :string, as: "UPPER(name)""#)
+            ),
+            []
+        );
+        // 新しいテーブルなら行がないので問題ない
+        assert_eq!(
+            check_sources("", &with(r#"t.integer "seq", auto_increment: true"#)),
+            []
+        );
+    }
+
+    #[test]
+    fn non_unique_indexes_with_more_than_three_columns_are_a_warning() {
+        let before = users("t.string \"a\"\nt.string \"b\"\nt.string \"c\"\nt.string \"d\"");
+        let with = |index: &str| {
+            users(&format!(
+                "t.string \"a\"\nt.string \"b\"\nt.string \"c\"\nt.string \"d\"\n{index}"
+            ))
+        };
+
+        assert_eq!(
+            check_sources(&before, &with(r#"t.index ["a", "b", "c", "d"]"#)),
+            [
+                ("add-index", Severity::Warning),
+                ("wide-index", Severity::Warning)
+            ]
+        );
+        assert_eq!(
+            check_sources(&before, &with(r#"t.index ["a", "b", "c"]"#)),
+            [("add-index", Severity::Warning)]
+        );
+        assert_eq!(
+            check_sources(
+                &before,
+                &with(r#"t.index ["a", "b", "c", "d"], unique: true"#)
+            ),
+            [("add-index", Severity::Warning)]
+        );
     }
 
     #[test]
