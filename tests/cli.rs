@@ -38,7 +38,7 @@ fn reports_dangerous_changes_and_exits_with_1() {
     assert_eq!(out.code, Some(1), "{}", out.stdout);
     assert!(
         out.stdout
-            .contains("error[remove-column]: users.nickname を削除しています"),
+            .contains("error[remove-column]: removing column users.nickname"),
         "{}",
         out.stdout
     );
@@ -49,20 +49,19 @@ fn reports_dangerous_changes_and_exits_with_1() {
     );
     assert!(
         out.stdout.contains(
-            "warning[change-column-type]: orders.amount の型を integer から bigint に変えています"
+            "warning[change-column-type]: changing the type of orders.amount from integer to bigint"
         ),
         "{}",
         out.stdout
     );
     assert!(
         out.stdout
-            .contains("warning[add-index]: users にインデックス(email)を足しています"),
+            .contains("warning[add-index]: adding an index on users (email)"),
         "{}",
         out.stdout
     );
     assert!(
-        out.stdout
-            .ends_with("エラー 1 件、警告 2 件、判定できない 0 件\n"),
+        out.stdout.ends_with("1 error, 2 warnings, 0 undecidable\n"),
         "{}",
         out.stdout
     );
@@ -73,7 +72,7 @@ fn exits_with_0_when_nothing_is_dangerous() {
     let out = miglint(&["--old", BEFORE, BEFORE]);
 
     assert_eq!(out.code, Some(0));
-    assert_eq!(out.stdout, "エラー 0 件、警告 0 件、判定できない 0 件\n");
+    assert_eq!(out.stdout, "0 errors, 0 warnings, 0 undecidable\n");
 }
 
 #[test]
@@ -83,7 +82,7 @@ fn exits_with_2_when_a_file_cannot_be_read() {
     assert_eq!(out.code, Some(2));
     assert!(
         out.stderr
-            .contains("tests/fixtures/missing.Schemafile を読めません"),
+            .contains("cannot read tests/fixtures/missing.Schemafile"),
         "{}",
         out.stderr
     );
@@ -156,7 +155,7 @@ fn compares_with_the_default_branch_by_default() {
     assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
     assert!(
         out.stdout
-            .contains("error[remove-column]: users.nickname を削除しています"),
+            .contains("error[remove-column]: removing column users.nickname"),
         "{}",
         out.stdout
     );
@@ -206,8 +205,7 @@ fn explains_how_to_continue_outside_git() {
 
     assert_eq!(out.code, Some(2));
     assert!(
-        out.stderr
-            .contains("--old で変更前のファイルを渡してください"),
+        out.stderr.contains("pass the old file with --old"),
         "{}",
         out.stderr
     );
@@ -221,7 +219,7 @@ fn explains_when_no_schema_file_is_found() {
 
     assert_eq!(out.code, Some(2));
     assert!(
-        out.stderr.contains("スキーマのファイルが見つかりません"),
+        out.stderr.contains("no schema file found"),
         "{}",
         out.stderr
     );
@@ -237,8 +235,7 @@ fn rejects_an_unknown_base() {
 
     assert_eq!(out.code, Some(2));
     assert!(
-        out.stderr
-            .contains("no-such-branch という git の ref が見つかりません"),
+        out.stderr.contains("git ref not found: no-such-branch"),
         "{}",
         out.stderr
     );
@@ -269,7 +266,7 @@ fn allows_removing_a_column_when_ignored_columns_is_deployed() {
     let out = miglint_in(repo.path(), &["--base", "main"]);
 
     assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.stdout, "エラー 0 件、警告 0 件、判定できない 0 件\n");
+    assert_eq!(out.stdout, "0 errors, 0 warnings, 0 undecidable\n");
 }
 
 #[test]
@@ -281,7 +278,7 @@ fn rejects_adding_ignored_columns_in_the_same_change() {
     assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
     assert!(
         out.stdout.contains(
-            "User (app/models/user.rb:1) の ignored_columns に \"nickname\" を足していますが、まだデプロイされていません。"
+            "\"nickname\" is added to ignored_columns of User (app/models/user.rb:1), but that change is not deployed yet."
         ),
         "{}",
         out.stdout
@@ -296,9 +293,8 @@ fn rejects_removing_a_column_without_ignored_columns() {
 
     assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
     assert!(
-        out.stdout.contains(
-            "User (app/models/user.rb:1) の ignored_columns に \"nickname\" がありません。"
-        ),
+        out.stdout
+            .contains("\"nickname\" is not in ignored_columns of User (app/models/user.rb:1)."),
         "{}",
         out.stdout
     );
@@ -315,8 +311,7 @@ fn explains_when_no_model_uses_the_table() {
 
     assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
     assert!(
-        out.stdout
-            .contains("テーブル users を使うモデルが見つからなかったので"),
+        out.stdout.contains("No model using table users was found"),
         "{}",
         out.stdout
     );
@@ -329,7 +324,7 @@ fn suppresses_findings_listed_in_the_config() {
     let repo = repo_removing_nickname(USER_MODEL, USER_MODEL);
     repo.write(
         ".miglint.yml",
-        "ignore:\n  - rule: remove-column\n    target: users.nickname\n    reason: 管理画面でしか使っていない\n",
+        "ignore:\n  - rule: remove-column\n    target: users.nickname\n    reason: only used in the admin panel\n",
     );
 
     let out = miglint_in(repo.path(), &["--base", "main"]);
@@ -337,7 +332,7 @@ fn suppresses_findings_listed_in_the_config() {
     assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
     assert_eq!(
         out.stdout,
-        "エラー 0 件、警告 0 件、判定できない 0 件(設定で止めた 1 件)\n"
+        "0 errors, 0 warnings, 0 undecidable (1 ignored by config)\n"
     );
 }
 
@@ -349,7 +344,7 @@ fn shows_the_target_to_write_in_the_config() {
 
     assert!(
         out.stdout
-            .contains("   = 止めるときの target: users.nickname\n"),
+            .contains("   = target to ignore: users.nickname\n"),
         "{}",
         out.stdout
     );
@@ -367,7 +362,7 @@ fn rejects_a_broken_config() {
 
     assert_eq!(out.code, Some(2));
     assert!(
-        out.stderr.contains(".miglint.yml の設定が正しくありません"),
+        out.stderr.contains("/.miglint.yml: cannot parse config"),
         "{}",
         out.stderr
     );
@@ -388,14 +383,13 @@ fn annotates_removed_columns_on_the_table_line_of_the_new_file() {
     assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
     assert!(
         out.stdout.starts_with(
-            "::error file=db/Schemafile,line=1,title=miglint remove-column%3A users.nickname を削除しています::"
+            "::error file=db/Schemafile,line=1,title=miglint remove-column%3A removing column users.nickname::"
         ),
         "{}",
         out.stdout
     );
     assert!(
-        out.stdout
-            .ends_with("エラー 1 件、警告 0 件、判定できない 0 件\n"),
+        out.stdout.ends_with("1 error, 0 warnings, 0 undecidable\n"),
         "{}",
         out.stdout
     );
