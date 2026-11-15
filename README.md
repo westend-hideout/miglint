@@ -66,6 +66,8 @@ error[remove-column]: removing column users.nickname
 | `change-column-type` | warning | Changing a column's type |
 | `add-not-null` | warning | Adding `null: false` to an existing column |
 | `add-index` | warning | Adding an index |
+| `add-foreign-key` | warning | Adding a foreign key (`t.references ..., foreign_key: true`, `t.foreign_key`, `add_foreign_key`) |
+| `add-check-constraint` | warning | Adding a check constraint (`t.check_constraint`, `add_check_constraint`) |
 | `unknown-change` | undecidable | A statement miglint can't parse was added or removed. Check it by eye |
 
 miglint never silently passes what it can't parse: such statements are reported as `unknown-change`.
@@ -98,7 +100,7 @@ ignore:
     reason: Only used in the admin panel; errors during deploy are acceptable
 ```
 
-- `target` is shown on each result as `target to ignore`. It is `table.column` for columns, `table` for tables, and `table.index_name` for indexes (columns joined by `,` if the index has no name)
+- `target` is shown on each result as `target to ignore`. It is `table.column` for columns, `table` for tables, `table.index_name` for indexes (columns joined by `,` if the index has no name), `table.foreign_key_name` for foreign keys (the column, or the referenced table, if there is no name), and `table.constraint_name` for check constraints (the expression if there is no name)
 - `reason` is required, so that reviewers can see why
 - Unknown rule IDs, unknown keys, and a missing `reason` are errors (exit code 2)
 - `unknown-change` can't be ignored

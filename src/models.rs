@@ -185,7 +185,7 @@ fn underscore(name: &str) -> String {
     out
 }
 
-fn pluralize(word: &str) -> String {
+pub(crate) fn pluralize(word: &str) -> String {
     const UNCOUNTABLE: [&str; 10] = [
         "equipment",
         "information",

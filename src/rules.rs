@@ -1,6 +1,6 @@
 //! 操作ごとに危険かを判定する。
 //!
-//! 区分(README.ja.md の「判定の考え方」):
+//! 区分:
 //! - A. データの量に関係なく危険 → エラー
 //! - B. DB の版で決まる → まだ扱わない(版の設定を入れるときに足す)
 //! - C. データの量で決まる → 警告と、確かめ方を示す
@@ -12,7 +12,7 @@ use crate::models::IgnoredStatus;
 use crate::schema::Column;
 
 /// すべての規則の ID。設定ファイルの書き間違いを見つけるのに使う。
-pub const RULES: [&str; 9] = [
+pub const RULES: [&str; 11] = [
     "remove-column",
     "rename-column",
     "rename-table",
@@ -21,6 +21,8 @@ pub const RULES: [&str; 9] = [
     "change-column-type",
     "add-not-null",
     "add-index",
+    "add-foreign-key",
+    "add-check-constraint",
     "unknown-change",
 ];
 
@@ -149,9 +151,35 @@ fn check_one(
             },
             format!("miglint can't judge this statement, so check it by eye: {}", unknown.text),
         )),
+        Operation::AddForeignKey { table, foreign_key } => Some(finding(
+            "add-foreign-key",
+            Severity::Warning,
+            format!(
+                "adding a foreign key from {table} to {}",
+                foreign_key.to_table
+            ),
+            format!(
+                "With foreign_key_checks enabled (the default), MySQL can only add a foreign key with the COPY algorithm, \
+                 which copies the table and blocks writes while it runs. Check the approximate row count:\n\
+                 SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}';"
+            ),
+        )),
+        Operation::AddCheckConstraint { table, check } => Some(finding(
+            "add-check-constraint",
+            Severity::Warning,
+            format!("adding a check constraint to {table}: {}", check.expression),
+            format!(
+                "MySQL 8.0.16 and later checks existing rows when the constraint is added, and the change fails if any row violates it.\n\
+                 Make sure no rows violate it first: SELECT COUNT(*) FROM {table} WHERE NOT ({});",
+                check.expression
+            ),
+        )),
+        // 外部キーと CHECK 制約を外すのは、既存の行を検査しないので扱わない
         Operation::CreateTable { .. }
         | Operation::AddColumn { .. }
-        | Operation::RemoveIndex { .. } => None,
+        | Operation::RemoveIndex { .. }
+        | Operation::RemoveForeignKey { .. }
+        | Operation::RemoveCheckConstraint { .. } => None,
     }
 }
 
@@ -298,6 +326,33 @@ t.index ["email"]"#,
             check_sources(&before, &after),
             [("add-index", Severity::Warning)]
         );
+        assert_eq!(check_sources("", &after), []);
+    }
+
+    #[test]
+    fn adding_a_foreign_key_is_a_warning_but_removing_is_fine() {
+        let before = users(r#"t.bigint "team_id""#);
+        let after = users(r#"t.references "team", foreign_key: true, index: false"#);
+        assert_eq!(
+            check_sources(&before, &after),
+            [("add-foreign-key", Severity::Warning)]
+        );
+        assert_eq!(check_sources(&after, &before), []);
+        assert_eq!(check_sources("", &after), []);
+    }
+
+    #[test]
+    fn adding_a_check_constraint_is_a_warning_but_removing_is_fine() {
+        let before = users(r#"t.integer "age""#);
+        let after = users(
+            r#"t.integer "age"
+t.check_constraint "age >= 0", name: "age_check""#,
+        );
+        assert_eq!(
+            check_sources(&before, &after),
+            [("add-check-constraint", Severity::Warning)]
+        );
+        assert_eq!(check_sources(&after, &before), []);
         assert_eq!(check_sources("", &after), []);
     }
 

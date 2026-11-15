@@ -66,6 +66,8 @@ error[remove-column]: removing column users.nickname
 | `change-column-type` | warning | カラムの型の変更 |
 | `add-not-null` | warning | 既存のカラムに `null: false` を付ける |
 | `add-index` | warning | インデックスの追加 |
+| `add-foreign-key` | warning | 外部キーの追加(`t.references ..., foreign_key: true`、`t.foreign_key`、`add_foreign_key`) |
+| `add-check-constraint` | warning | CHECK 制約の追加(`t.check_constraint`、`add_check_constraint`) |
 | `unknown-change` | 判定できない | miglint が読めない文が増えた・消えた。人の目で確かめる |
 
 読めないものを黙って通すことはせず、`unknown-change` として報告する。
@@ -98,7 +100,7 @@ ignore:
     reason: 管理画面でしか使っておらず、デプロイ中のエラーを許容する
 ```
 
-- `target` は各結果に `target to ignore` として表示される。カラムなら `テーブル.カラム`、テーブルなら `テーブル`、インデックスなら `テーブル.インデックスの名前`(名前がなければカラムを `,` でつないだもの)
+- `target` は各結果に `target to ignore` として表示される。カラムなら `テーブル.カラム`、テーブルなら `テーブル`、インデックスなら `テーブル.インデックスの名前`(名前がなければカラムを `,` でつないだもの)、外部キーなら `テーブル.外部キーの名前`(名前がなければカラム、それもなければ参照先のテーブル)、CHECK 制約なら `テーブル.制約の名前`(名前がなければ式)
 - `reason` は必須。なぜ止めたかをレビューで見えるようにするため
 - 知らない規則の ID、知らない項目、`reason` の書き忘れはエラーになる(終了コード 2)
 - `unknown-change` は止められない

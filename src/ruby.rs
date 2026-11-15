@@ -33,6 +33,17 @@ pub(crate) fn split_arguments<'pr>(
     (positional, keywords)
 }
 
+/// `{ to_table: "x", on_delete: :cascade }` のようなハッシュの中身。ハッシュでなければ `None`。
+pub(crate) fn hash_entries<'pr>(node: &Node<'pr>) -> Option<BTreeMap<String, Node<'pr>>> {
+    let hash = node.as_hash_node()?;
+    let mut entries = BTreeMap::new();
+    for element in hash.elements().iter() {
+        let assoc = element.as_assoc_node()?;
+        entries.insert(string_value(&assoc.key())?, assoc.value());
+    }
+    Some(entries)
+}
+
 /// `do ... end` の中の文。ブロックがなければ `None`、中身が空なら空の `Vec`。
 pub(crate) fn block_statements<'pr>(call: &CallNode<'pr>) -> Option<Vec<Node<'pr>>> {
     let block = call.block()?.as_block_node()?;
