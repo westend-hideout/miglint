@@ -17,11 +17,11 @@ impl Repo {
     /// `dir` を含むリポジトリを探す。
     pub fn discover(dir: &Path) -> Result<Self> {
         let root = git(dir, &["rev-parse", "--show-toplevel"])
-            .context("git のリポジトリの中で動かすか、--old で変更前のファイルを渡してください")?;
+            .context("run inside a git repository, or pass the old file with --old")?;
         let root = PathBuf::from(root.trim());
         let root = root
             .canonicalize()
-            .with_context(|| format!("{} を開けません", root.display()))?;
+            .with_context(|| format!("cannot open {}", root.display()))?;
         Ok(Self { root })
     }
 
@@ -33,14 +33,14 @@ impl Repo {
         let name = match base {
             Some(name) => {
                 if !self.resolves(name) {
-                    bail!("{name} という git の ref が見つかりません");
+                    bail!("git ref not found: {name}");
                 }
                 name.to_string()
             }
             None => self.default_base()?,
         };
         let commit = git(&self.root, &["merge-base", &name, "HEAD"])
-            .with_context(|| format!("{name} と HEAD の分岐点が見つかりません"))?;
+            .with_context(|| format!("no merge base between {name} and HEAD"))?;
         Ok(Base {
             name,
             commit: commit.trim().to_string(),
@@ -70,10 +70,10 @@ impl Repo {
     pub fn relative(&self, path: &Path) -> Result<String> {
         let absolute = path
             .canonicalize()
-            .with_context(|| format!("{} を開けません", path.display()))?;
+            .with_context(|| format!("cannot open {}", path.display()))?;
         let relative = absolute
             .strip_prefix(&self.root)
-            .with_context(|| format!("{} は git のリポジトリの外にあります", path.display()))?;
+            .with_context(|| format!("{} is outside the git repository", path.display()))?;
         let parts: Vec<_> = relative
             .components()
             .map(|c| c.as_os_str().to_string_lossy())
@@ -101,7 +101,7 @@ impl Repo {
                 return Ok(candidate);
             }
         }
-        bail!("比べる相手のブランチが見つかりません。--base で指定してください")
+        bail!("no branch to compare against was found; specify one with --base")
     }
 
     fn resolves(&self, name: &str) -> bool {
@@ -133,13 +133,13 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .arg(dir)
         .args(args)
         .output()
-        .context("git を実行できません")?;
+        .context("cannot run git")?;
     if !output.status.success() {
         bail!(
-            "git {} が失敗しました: {}",
+            "git {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    String::from_utf8(output.stdout).context("git の出力が UTF-8 ではありません")
+    String::from_utf8(output.stdout).context("git output is not UTF-8")
 }

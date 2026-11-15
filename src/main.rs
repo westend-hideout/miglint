@@ -15,39 +15,39 @@ use miglint::{diff, rules, schema};
 /// 省略したときに探すスキーマのファイル。前から順に探す。
 const DEFAULT_PATHS: [&str; 3] = ["Schemafile", "db/Schemafile", "db/schema.rb"];
 
-/// Rails のスキーマ変更を、DB に接続せずに検査する。
+/// Statically checks Rails schema changes without connecting to a database.
 ///
-/// 変更後のスキーマ(作業中のファイル)を、git の分岐点の時点のものと比べる。
+/// Compares the changed schema (the working file) with the one at the git merge base.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// 検査するスキーマのファイル。省略すると Schemafile、db/Schemafile、db/schema.rb の順に探す
+    /// Schema file to check. If omitted, looks for Schemafile, db/Schemafile, then db/schema.rb
     path: Option<PathBuf>,
 
-    /// 比べる相手の git の ref(ブランチ、タグ、commit)。この ref と HEAD の分岐点の時点と比べる。
-    /// 省略すると origin の既定のブランチを使う
+    /// Git ref (branch, tag, or commit) to compare against. Compares with the merge base of this ref and HEAD.
+    /// Defaults to origin's default branch
     #[arg(long, conflicts_with = "old")]
     base: Option<String>,
 
-    /// 比べる相手を、git ではなくファイルで渡す
+    /// Old schema file to compare against, instead of using git
     #[arg(long)]
     old: Option<PathBuf>,
 
-    /// 設定ファイル。省略すると、git のリポジトリの根(--old のときは今いるディレクトリ)の .miglint.yml を使う。
-    /// なければ何も止めない
+    /// Config file. Defaults to .miglint.yml at the git repository root (the current directory with --old).
+    /// If it doesn't exist, nothing is ignored
     #[arg(long)]
     config: Option<PathBuf>,
 
-    /// 結果の出し方。github は GitHub Actions で PR の差分に注釈を付ける
+    /// Output format. github annotates the PR diff in GitHub Actions
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Format {
-    /// 端末向け
+    /// For terminals
     Text,
-    /// GitHub Actions のワークフローコマンド(注釈)
+    /// GitHub Actions workflow commands (annotations)
     Github,
 }
 
@@ -156,8 +156,8 @@ fn find_default_path() -> Result<PathBuf> {
     {
         Some(path) => Ok(path),
         None => bail!(
-            "スキーマのファイルが見つかりません({})。パスを指定してください",
-            DEFAULT_PATHS.join("、")
+            "no schema file found (looked for {}); pass a path",
+            DEFAULT_PATHS.join(", ")
         ),
     }
 }
@@ -188,9 +188,9 @@ fn read_models(root: &Path) -> Result<Vec<Model>> {
 }
 
 fn read(path: &Path) -> Result<String> {
-    std::fs::read_to_string(path).with_context(|| format!("{} を読めません", path.display()))
+    std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
 fn parse_schema(source: &str, label: &str) -> Result<Schema> {
-    schema::parse(source).with_context(|| format!("{label} を解釈できません"))
+    schema::parse(source).with_context(|| format!("cannot parse {label}"))
 }

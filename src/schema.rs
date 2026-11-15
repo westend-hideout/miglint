@@ -87,7 +87,7 @@ pub fn parse(source: &str) -> Result<Schema> {
     let result = ruby_prism::parse(source.as_bytes());
     if let Some(error) = result.errors().next() {
         bail!(
-            "{}行目: Ruby として読めません: {}",
+            "line {}: not valid Ruby: {}",
             error.location().start_line(),
             String::from_utf8_lossy(error.message())
         );
@@ -96,7 +96,7 @@ pub fn parse(source: &str) -> Result<Schema> {
     let mut schema = Schema::default();
     let root = result.node();
     let Some(program) = root.as_program_node() else {
-        bail!("Ruby の構文木の形が想定と違います");
+        bail!("unexpected Ruby syntax tree");
     };
     for statement in program.statements().body().iter() {
         read_top_level(&statement, &mut schema);
@@ -402,9 +402,6 @@ end
     #[test]
     fn rejects_invalid_ruby() {
         let error = parse("create_table \"users\" do |t|\n").unwrap_err();
-        assert!(
-            error.to_string().contains("Ruby として読めません"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("not valid Ruby"), "{error}");
     }
 }

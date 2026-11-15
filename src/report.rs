@@ -30,7 +30,7 @@ pub fn render(findings: &[Finding], suppressed: usize, paths: &Paths<'_>) -> Str
             let _ = writeln!(out, "   = {line}");
         }
         if let Some(target) = &finding.target {
-            let _ = writeln!(out, "   = 止めるときの target: {target}");
+            let _ = writeln!(out, "   = target to ignore: {target}");
         }
         out.push('\n');
     }
@@ -59,7 +59,7 @@ pub fn render_github(findings: &[Finding], suppressed: usize, new_path: &str) ->
 
         let mut message = finding.help.clone();
         if let Some(target) = &finding.target {
-            let _ = write!(message, "\n止めるときの target: {target}");
+            let _ = write!(message, "\nTarget to ignore: {target}");
         }
         let _ = writeln!(out, "::{command} {properties}::{}", escape_data(&message));
     }
@@ -82,16 +82,25 @@ fn summary(findings: &[Finding], suppressed: usize) -> String {
             .count()
     };
     let mut out = format!(
-        "エラー {} 件、警告 {} 件、判定できない {} 件",
-        count(Severity::Error),
-        count(Severity::Warning),
+        "{}, {}, {} undecidable",
+        plural(count(Severity::Error), "error"),
+        plural(count(Severity::Warning), "warning"),
         count(Severity::Unknown)
     );
     if suppressed > 0 {
-        let _ = write!(out, "(設定で止めた {suppressed} 件)");
+        let _ = write!(out, " ({suppressed} ignored by config)");
     }
     out.push('\n');
     out
+}
+
+/// `1 error`、`2 errors` のように、数と名詞をつなぐ。
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
 }
 
 /// ワークフローコマンドの本文のエスケープ。
@@ -116,8 +125,8 @@ mod tests {
                 rule: "add-index",
                 severity: Severity::Warning,
                 target: None,
-                title: "警告".into(),
-                help: "1 行目\n2 行目".into(),
+                title: "warn".into(),
+                help: "line 1\nline 2".into(),
                 side: Side::New,
                 line: 5,
                 new_line: Some(5),
@@ -126,8 +135,8 @@ mod tests {
                 rule: "remove-column",
                 severity: Severity::Error,
                 target: Some("users.nickname".into()),
-                title: "エラー".into(),
-                help: "説明".into(),
+                title: "fail".into(),
+                help: "help".into(),
                 side: Side::Old,
                 line: 3,
                 new_line: Some(1),
@@ -147,9 +156,9 @@ mod tests {
         );
         assert_eq!(
             out,
-            "error[remove-column]: エラー\n  --> a/Schemafile:3\n   = 説明\n   = 止めるときの target: users.nickname\n\n\
-             warning[add-index]: 警告\n  --> b/Schemafile:5\n   = 1 行目\n   = 2 行目\n\n\
-             エラー 1 件、警告 1 件、判定できない 0 件(設定で止めた 2 件)\n"
+            "error[remove-column]: fail\n  --> a/Schemafile:3\n   = help\n   = target to ignore: users.nickname\n\n\
+             warning[add-index]: warn\n  --> b/Schemafile:5\n   = line 1\n   = line 2\n\n\
+             1 error, 1 warning, 0 undecidable (2 ignored by config)\n"
         );
     }
 
@@ -158,9 +167,9 @@ mod tests {
         let out = render_github(&findings(), 0, "db/Schemafile");
         assert_eq!(
             out,
-            "::error file=db/Schemafile,line=1,title=miglint remove-column%3A エラー::説明%0A止めるときの target: users.nickname\n\
-             ::warning file=db/Schemafile,line=5,title=miglint add-index%3A 警告::1 行目%0A2 行目\n\
-             エラー 1 件、警告 1 件、判定できない 0 件\n"
+            "::error file=db/Schemafile,line=1,title=miglint remove-column%3A fail::help%0ATarget to ignore: users.nickname\n\
+             ::warning file=db/Schemafile,line=5,title=miglint add-index%3A warn::line 1%0Aline 2\n\
+             1 error, 1 warning, 0 undecidable\n"
         );
     }
 
@@ -173,6 +182,11 @@ mod tests {
             out.starts_with("::error file=db/Schemafile,title="),
             "{out}"
         );
+    }
+
+    #[test]
+    fn pluralizes_the_summary() {
+        assert_eq!(summary(&[], 0), "0 errors, 0 warnings, 0 undecidable\n");
     }
 
     #[test]

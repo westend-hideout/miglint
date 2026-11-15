@@ -82,61 +82,61 @@ fn check_one(
     match operation {
         Operation::RemoveColumn { table, column, .. } => {
             let name = &column.name;
-            let reason = "動いているアプリは起動時のカラムの一覧を覚えているため、カラムだけが先に消えると INSERT などが失敗します。";
+            let reason = "Running app processes cache the column list at boot, so if the column disappears first, INSERTs and other queries fail.";
             let help = match ignored_status(table, name) {
                 IgnoredStatus::Deployed => return None,
                 IgnoredStatus::AddedInThisChange { model } => format!(
-                    "{model} の ignored_columns に \"{name}\" を足していますが、まだデプロイされていません。\n\
-                     {reason}\nignored_columns の変更だけを先にデプロイし、カラムの削除は別の変更に分けてください。"
+                    "\"{name}\" is added to ignored_columns of {model}, but that change is not deployed yet.\n\
+                     {reason}\nDeploy the ignored_columns change on its own first, and remove the column in a separate change."
                 ),
                 IgnoredStatus::Missing { model } => format!(
-                    "{model} の ignored_columns に \"{name}\" がありません。\n\
-                     {reason}\n先に ignored_columns に \"{name}\" を足してデプロイし、その後でカラムを削除してください。"
+                    "\"{name}\" is not in ignored_columns of {model}.\n\
+                     {reason}\nAdd \"{name}\" to ignored_columns and deploy it first, then remove the column."
                 ),
                 IgnoredStatus::Unreadable { model } => format!(
-                    "{model} の ignored_columns を読めなかったので、\"{name}\" がデプロイ済みかを確かめられません。\n\
-                     {reason}\nignored_columns に \"{name}\" があり、デプロイ済みであることを確かめてください。"
+                    "Could not read ignored_columns of {model}, so miglint can't verify that \"{name}\" is already deployed.\n\
+                     {reason}\nMake sure \"{name}\" is in ignored_columns and that the change is deployed."
                 ),
                 IgnoredStatus::NoModel => format!(
-                    "テーブル {table} を使うモデルが見つからなかったので、ignored_columns を確かめられません。\n\
-                     {reason}\n先にモデルの ignored_columns に \"{name}\" を足してデプロイし、その後でカラムを削除してください。\n\
-                     モデルのクラス名からテーブル名を推測できない場合は、モデルに self.table_name を書くと見つけられます。"
+                    "No model using table {table} was found, so ignored_columns can't be checked.\n\
+                     {reason}\nAdd \"{name}\" to the model's ignored_columns and deploy it first, then remove the column.\n\
+                     If the table name can't be inferred from the model's class name, add self.table_name to the model so miglint can find it."
                 ),
                 IgnoredStatus::NotChecked => format!(
-                    "{reason}\n先にモデルの ignored_columns に \"{name}\" を足してデプロイし、その後でカラムを削除してください。"
+                    "{reason}\nAdd \"{name}\" to the model's ignored_columns and deploy it first, then remove the column."
                 ),
             };
-            Some(finding("remove-column", Severity::Error, format!("{table}.{name} を削除しています"), help))
+            Some(finding("remove-column", Severity::Error, format!("removing column {table}.{name}"), help))
         }
         Operation::RenameColumn { table, from, column } => Some(finding(
             "rename-column",
             Severity::Error,
-            format!("{table}.{from} を {} に名前を変えています", column.name),
-            "動いているアプリは古い名前を使い続けるため、切り替えの間にエラーになります。\n\
-             新しいカラムを足してデータを移し、アプリを切り替えてから古いカラムを消す、という段階を踏んでください。"
+            format!("renaming column {table}.{from} to {}", column.name),
+            "Running app processes keep using the old name, so queries fail during the switchover.\n\
+             Do it in steps: add the new column, copy the data, switch the app over, then remove the old column."
                 .to_string(),
         )),
         Operation::RenameTable { from, to, .. } => Some(finding(
             "rename-table",
             Severity::Error,
-            format!("テーブル {from} を {to} に名前を変えています"),
-            "動いているアプリは古いテーブル名を使い続けるため、切り替えの間にエラーになります。\n\
-             新しいテーブルを作ってデータを移す、ビューを挟むなど、段階を踏んでください。"
+            format!("renaming table {from} to {to}"),
+            "Running app processes keep using the old table name, so queries fail during the switchover.\n\
+             Do it in steps, e.g. create a new table and copy the data, or put a view in between."
                 .to_string(),
         )),
         Operation::DropTable { table, .. } => Some(finding(
             "drop-table",
             Severity::Warning,
-            format!("テーブル {table} を削除しています"),
-            "アプリのコードがこのテーブル(モデル)を参照していないことを、デプロイ済みの状態で確かめてください。".to_string(),
+            format!("dropping table {table}"),
+            "Make sure the deployed app code no longer references this table (or its model).".to_string(),
         )),
         Operation::ChangeColumn { table, before, after } => check_change_column(table, before, after, finding),
         Operation::AddIndex { table, index } => Some(finding(
             "add-index",
             Severity::Warning,
-            format!("{table} にインデックス({})を足しています", index.columns.join(", ")),
+            format!("adding an index on {table} ({})", index.columns.join(", ")),
             format!(
-                "テーブルが大きいと作成に時間がかかり、レプリカの遅延の原因にもなります。行数の目安を確かめてください:\n\
+                "On a large table, building the index takes time and can cause replica lag. Check the approximate row count:\n\
                  SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}';"
             ),
         )),
@@ -144,10 +144,10 @@ fn check_one(
             "unknown-change",
             Severity::Unknown,
             match side {
-                Side::New => "miglint が読めない文が増えています".to_string(),
-                Side::Old => "miglint が読めない文が消えています".to_string(),
+                Side::New => "added a statement miglint can't parse".to_string(),
+                Side::Old => "removed a statement miglint can't parse".to_string(),
             },
-            format!("中身を判定できないので、人の目で確かめてください: {}", unknown.text),
+            format!("miglint can't judge this statement, so check it by eye: {}", unknown.text),
         )),
         Operation::CreateTable { .. }
         | Operation::AddColumn { .. }
@@ -167,9 +167,12 @@ fn check_change_column(
         return Some(finding(
             "change-column-type",
             Severity::Warning,
-            format!("{column} の型を {} から {} に変えています", before.type_name, after.type_name),
-            "MySQL では型の変更はテーブルのコピーになり、その間は書き込みが止まります。\n\
-             テーブルの大きさと、データが切り詰められたり変換に失敗したりしないかを確かめてください。"
+            format!(
+                "changing the type of {column} from {} to {}",
+                before.type_name, after.type_name
+            ),
+            "In MySQL, changing a column type copies the table and blocks writes while it runs.\n\
+             Check the table size, and make sure no data gets truncated or fails to convert."
                 .to_string(),
         ));
     }
@@ -180,9 +183,9 @@ fn check_change_column(
         return Some(finding(
             "narrow-column",
             Severity::Error,
-            format!("{column} の limit を {old_limit} から {new_limit} に縮めています"),
-            "既存のデータが入りきらないと、変更が失敗するか、データが切り詰められます。\n\
-             縮める前に、入りきらない行がないことを確かめてください。"
+            format!("shrinking the limit of {column} from {old_limit} to {new_limit}"),
+            "If existing data doesn't fit, the change fails or the data gets truncated.\n\
+             Before shrinking, make sure no rows exceed the new limit."
                 .to_string(),
         ));
     }
@@ -191,10 +194,10 @@ fn check_change_column(
         return Some(finding(
             "add-not-null",
             Severity::Warning,
-            format!("{column} に NOT NULL を付けています"),
+            format!("adding NOT NULL to {column}"),
             format!(
-                "既存の行に NULL があると変更が失敗します。テーブルの作り直しも起きるので、大きいテーブルでは時間がかかります。\n\
-                 先に NULL の行がないことを確かめてください: SELECT COUNT(*) FROM {table} WHERE {} IS NULL;",
+                "The change fails if existing rows contain NULL. It also rebuilds the table, which takes time on large tables.\n\
+                 First make sure there are no NULL rows: SELECT COUNT(*) FROM {table} WHERE {} IS NULL;",
                 after.name
             ),
         ));
