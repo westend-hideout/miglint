@@ -12,7 +12,7 @@ use crate::models::IgnoredStatus;
 use crate::schema::Column;
 
 /// すべての規則の ID。設定ファイルの書き間違いを見つけるのに使う。
-pub const RULES: [&str; 14] = [
+pub const RULES: [&str; 15] = [
     "remove-column",
     "rename-column",
     "rename-table",
@@ -24,6 +24,7 @@ pub const RULES: [&str; 14] = [
     "wide-index",
     "add-auto-increment-column",
     "add-stored-generated-column",
+    "add-expression-default-column",
     "add-foreign-key",
     "add-check-constraint",
     "unknown-change",
@@ -78,6 +79,8 @@ fn new_finding(
     title: String,
     help: String,
 ) -> Finding {
+    // RULES に入れ忘れると、設定ファイルでその規則を止められなくなる
+    debug_assert!(RULES.contains(&rule), "{rule} is not in RULES");
     let (side, line) = operation.location();
     Finding {
         rule,
@@ -243,6 +246,25 @@ fn check_add_column(
             format!(
                 "MySQL doesn't permit concurrent writes while adding an auto-increment column \
                  (at least ALGORITHM=INPLACE, LOCK=SHARED is required), so writes are blocked until it finishes. \
+                 Check the approximate row count:\n{row_count}"
+            ),
+        ));
+    }
+
+    // Rails は MySQL の式の既定値を `-> { "(now())" }` のように括弧付きで書き出す。
+    // 括弧のない `CURRENT_TIMESTAMP` などは式の既定値ではなく、INSTANT で足せる(手元の 8.0.46 で確かめた)
+    if let Some(expression) = &column.default_function
+        && expression.trim_start().starts_with('(')
+    {
+        return Some(finding(
+            "add-expression-default-column",
+            Severity::Warning,
+            format!("adding a column with an expression default {name}"),
+            format!(
+                "MySQL 8.0 adds a column with an expression default such as {expression} with the COPY algorithm, \
+                 which copies the table and blocks writes while it runs. \
+                 Instead, add the column without a default, then set the default in a separate change \
+                 (setting an expression default on an existing column doesn't copy the table). \
                  Check the approximate row count:\n{row_count}"
             ),
         ));
@@ -463,6 +485,41 @@ t.check_constraint "age >= 0", name: "age_check""#,
         // 新しいテーブルなら行がないので問題ない
         assert_eq!(
             check_sources("", &with(r#"t.integer "seq", auto_increment: true"#)),
+            []
+        );
+    }
+
+    #[test]
+    fn adding_a_column_with_an_expression_default_is_a_warning() {
+        let before = users(r#"t.string "name""#);
+        let with = |line: &str| users(&format!("t.string \"name\"\n{line}"));
+
+        // 括弧で囲んだ式の既定値は、MySQL 8.0 で COPY になる(手元の 8.0.46 で確かめた)
+        assert_eq!(
+            check_sources(
+                &before,
+                &with(r#"t.datetime "synced_at", default: -> { "(now())" }"#)
+            ),
+            [("add-expression-default-column", Severity::Warning)]
+        );
+        // 括弧のない CURRENT_TIMESTAMP は式の既定値ではなく、INSTANT で足せる
+        assert_eq!(
+            check_sources(
+                &before,
+                &with(r#"t.datetime "synced_at", default: -> { "CURRENT_TIMESTAMP" }"#)
+            ),
+            []
+        );
+        // ふつうの値の既定値も INSTANT で足せる
+        assert_eq!(
+            check_sources(&before, &with(r#"t.integer "count", default: 0"#)),
+            []
+        );
+        assert_eq!(
+            check_sources(
+                "",
+                &with(r#"t.datetime "synced_at", default: -> { "(now())" }"#)
+            ),
             []
         );
     }

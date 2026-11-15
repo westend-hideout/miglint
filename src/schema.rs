@@ -11,8 +11,8 @@ use ruby_prism::{CallNode, Node};
 
 use crate::models::pluralize;
 use crate::ruby::{
-    block_statements, hash_entries, line_of, method_name, source_text, split_arguments,
-    string_list, string_value,
+    block_statements, hash_entries, lambda_string, line_of, method_name, source_text,
+    split_arguments, string_list, string_value,
 };
 
 /// スキーマのファイル 1 つ分の中身。
@@ -50,6 +50,8 @@ pub struct Column {
     pub options: BTreeMap<String, String>,
     /// Ridgepole の `renamed_from:`。
     pub renamed_from: Option<String>,
+    /// `default: -> { "(now())" }` の中身(`(now())`)。Rails はこれをそのまま SQL の `DEFAULT` に書く。
+    pub default_function: Option<String>,
     pub line: usize,
 }
 
@@ -448,6 +450,7 @@ fn column_from(
         type_name: type_name.to_string(),
         options,
         renamed_from: keywords.get("renamed_from").and_then(string_value),
+        default_function: keywords.get("default").and_then(lambda_string),
         line,
     }
 }
