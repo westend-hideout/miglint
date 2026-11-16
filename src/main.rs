@@ -12,7 +12,7 @@ use miglint::rules::Severity;
 use miglint::schema::Schema;
 use miglint::{diff, rules, schema};
 
-/// 省略したときに探すスキーマのファイル。前から順に探す。
+/// Schema files to look for when no path is given, in order.
 const DEFAULT_PATHS: [&str; 3] = ["Schemafile", "db/Schemafile", "db/schema.rb"];
 
 /// Statically checks Rails schema changes without connecting to a database.
@@ -62,7 +62,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// 検査して結果を出す。エラーがあれば `true` を返す。
+/// Runs the checks and prints the results. Returns `true` if there are errors.
 fn run(cli: &Cli) -> Result<bool> {
     let path = match &cli.path {
         Some(path) => path.clone(),
@@ -71,7 +71,7 @@ fn run(cli: &Cli) -> Result<bool> {
     let new = parse_schema(&read(&path)?, &path.display().to_string())?;
     let new_label = path.display().to_string();
 
-    // git で比べるときだけ、モデルの ignored_columns をデプロイ済みの時点と比べられる
+    // Only when comparing with git can models' ignored_columns be compared with the deployed state
     let mut git_base = None;
     let (old, old_label) = match &cli.old {
         Some(old_path) => {
@@ -86,7 +86,7 @@ fn run(cli: &Cli) -> Result<bool> {
             )?;
             let base = repo.merge_base(cli.base.as_deref())?;
             let label = format!("{}:{}", base.name, repo.relative(&path)?);
-            // 分岐点にファイルがなければ、空のスキーマから作ったものとして扱う
+            // If the file doesn't exist at the merge base, treat it as created from an empty schema
             let source = repo.show(&base.commit, &path)?.unwrap_or_default();
             git_base = Some((repo, base.commit));
             (parse_schema(&source, &label)?, label)
@@ -104,7 +104,7 @@ fn run(cli: &Cli) -> Result<bool> {
     let findings = rules::check(&operations, |table, column| match &git_base {
         None => IgnoredStatus::NotChecked,
         Some((repo, commit)) => ignored_status(table, column, &new_models, |relative| {
-            // 読めないときは、分岐点にモデルがなかったものとして扱う(=デプロイ済みとは言わない)
+            // If it can't be read, treat the model as absent at the merge base (i.e. not deployed)
             repo.show_relative(commit, relative)
                 .ok()
                 .flatten()
@@ -113,7 +113,7 @@ fn run(cli: &Cli) -> Result<bool> {
         }),
     });
 
-    // 設定ファイルは、git で比べるならリポジトリの根、そうでなければ今いるディレクトリから探す
+    // Look for the config file at the repository root when using git, otherwise in the current directory
     let config_path = match (&cli.config, &git_base) {
         (Some(path), _) => path.clone(),
         (None, Some((repo, _))) => repo.root().join(config::FILE_NAME),
@@ -134,7 +134,7 @@ fn run(cli: &Cli) -> Result<bool> {
             },
         ),
         Format::Github => {
-            // 注釈のパスはリポジトリの根から。git を使わないときは渡されたパスのまま
+            // Annotation paths are relative to the repository root. Without git, use the given path as is
             let new_path = match &git_base {
                 Some((repo, _)) => repo.relative(&path)?,
                 None => new_label.clone(),
@@ -162,7 +162,7 @@ fn find_default_path() -> Result<PathBuf> {
     }
 }
 
-/// 作業中の `app/models` の下のモデルを、すべて読む。
+/// Reads all models under `app/models` in the working tree.
 fn read_models(root: &Path) -> Result<Vec<Model>> {
     let mut models = Vec::new();
     let mut directories = vec![root.join("app/models")];

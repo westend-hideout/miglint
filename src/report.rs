@@ -1,17 +1,17 @@
-//! 判定の結果を文字列にする。端末向け(`text`)と、GitHub Actions の注釈(`github`)がある。
+//! Formats findings, either for the terminal (`text`) or as GitHub Actions annotations (`github`).
 
 use std::fmt::Write as _;
 
 use crate::diff::Side;
 use crate::rules::{Finding, Severity};
 
-/// 結果を出すときに、前後のファイルをどう呼ぶか。
+/// How to name the old and new files in the output.
 pub struct Paths<'a> {
     pub old: &'a str,
     pub new: &'a str,
 }
 
-/// 結果を rustc に似た形の文字列にする。`suppressed` は設定ファイルで止めた件数。
+/// Formats findings in a rustc-like style. `suppressed` is the number ignored by the config file.
 pub fn render(findings: &[Finding], suppressed: usize, paths: &Paths<'_>) -> String {
     let mut out = String::new();
     for finding in sorted(findings) {
@@ -38,10 +38,10 @@ pub fn render(findings: &[Finding], suppressed: usize, paths: &Paths<'_>) -> Str
     out
 }
 
-/// GitHub Actions のワークフローコマンドで、PR の差分に注釈を付ける形にする。
+/// Formats findings as GitHub Actions workflow commands that annotate the PR diff.
 ///
-/// `new_path` はリポジトリの根からの変更後のファイルのパス。注釈は変更後のファイルにしか付けられないので、
-/// 変更前の行を指す結果は `Finding::new_line` に付け替える。最後に、端末向けと同じまとめの行を出す。
+/// `new_path` is the new file's path from the repository root. Annotations can only be placed on the new file,
+/// so findings pointing to old lines are moved to `Finding::new_line`. Ends with the same summary line as the terminal format.
 pub fn render_github(findings: &[Finding], suppressed: usize, new_path: &str) -> String {
     let mut out = String::new();
     for finding in sorted(findings) {
@@ -67,7 +67,7 @@ pub fn render_github(findings: &[Finding], suppressed: usize, new_path: &str) ->
     out
 }
 
-/// エラーを先に並べる。
+/// Sorts errors first.
 fn sorted(findings: &[Finding]) -> Vec<&Finding> {
     let mut sorted: Vec<_> = findings.iter().collect();
     sorted.sort_by_key(|finding| finding.severity);
@@ -94,7 +94,7 @@ fn summary(findings: &[Finding], suppressed: usize) -> String {
     out
 }
 
-/// `1 error`、`2 errors` のように、数と名詞をつなぐ。
+/// Joins a count and a noun, like `1 error` or `2 errors`.
 fn plural(count: usize, noun: &str) -> String {
     if count == 1 {
         format!("{count} {noun}")
@@ -103,14 +103,14 @@ fn plural(count: usize, noun: &str) -> String {
     }
 }
 
-/// ワークフローコマンドの本文のエスケープ。
+/// Escapes the message of a workflow command.
 fn escape_data(text: &str) -> String {
     text.replace('%', "%25")
         .replace('\r', "%0D")
         .replace('\n', "%0A")
 }
 
-/// ワークフローコマンドの `file=` や `title=` のエスケープ。本文のエスケープに `:` と `,` が加わる。
+/// Escapes `file=` and `title=` in a workflow command. Same as the message escaping, plus `:` and `,`.
 fn escape_property(text: &str) -> String {
     escape_data(text).replace(':', "%3A").replace(',', "%2C")
 }

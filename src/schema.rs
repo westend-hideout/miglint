@@ -1,8 +1,8 @@
-//! スキーマのファイル(Ridgepole の Schemafile や Rails の schema.rb)を読み、
-//! テーブル・カラム・インデックスの形にする。
+//! Reads a schema file (Ridgepole's Schemafile or Rails' schema.rb)
+//! into tables, columns, and indexes.
 //!
-//! Ruby として実行はせず、Prism で構文木にして、決まった形の呼び出しだけを読む。
-//! 読めなかった文は `Schema::unknowns` に集め、黙って捨てない。
+//! The file is not executed as Ruby. It is parsed into a syntax tree with Prism, and only calls of known shapes are read.
+//! Unparsable statements are collected in `Schema::unknowns` instead of being silently dropped.
 
 use std::collections::BTreeMap;
 
@@ -15,18 +15,18 @@ use crate::ruby::{
     split_arguments, string_list, string_value,
 };
 
-/// スキーマのファイル 1 つ分の中身。
+/// The contents of one schema file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Schema {
     pub tables: BTreeMap<String, Table>,
-    /// 解釈できなかった文。中身の文字列で差分を取り、変わっていれば「判定できない」と報告する。
+    /// Statements that couldn't be interpreted. They are diffed by their source text and reported as undecidable if changed.
     pub unknowns: Vec<Unknown>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     pub name: String,
-    /// Ridgepole の `renamed_from:`。
+    /// Ridgepole's `renamed_from:`.
     pub renamed_from: Option<String>,
     pub columns: Vec<Column>,
     pub indexes: Vec<Index>,
@@ -44,13 +44,13 @@ impl Table {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     pub name: String,
-    /// `t.string` なら `string`。
+    /// `string` for `t.string`.
     pub type_name: String,
-    /// `null: false` なら `"null" => "false"`。値は Ruby のソースの文字列のまま持つ。
+    /// `"null" => "false"` for `null: false`. Values are kept as Ruby source text.
     pub options: BTreeMap<String, String>,
-    /// Ridgepole の `renamed_from:`。
+    /// Ridgepole's `renamed_from:`.
     pub renamed_from: Option<String>,
-    /// `default: -> { "(now())" }` の中身(`(now())`)。Rails はこれをそのまま SQL の `DEFAULT` に書く。
+    /// The body of `default: -> { "(now())" }` (`(now())`). Rails writes it into the SQL `DEFAULT` as is.
     pub default_function: Option<String>,
     pub line: usize,
 }
@@ -60,7 +60,7 @@ impl Column {
         self.options.get(key).map(String::as_str)
     }
 
-    /// `null: false` が付いていなければ NULL を許す(Rails と同じ既定)。
+    /// NULL is allowed unless `null: false` is given (the same default as Rails).
     pub fn nullable(&self) -> bool {
         self.option("null") != Some("false")
     }
@@ -75,27 +75,27 @@ pub struct Index {
 }
 
 impl Index {
-    /// 前後のスキーマで同じインデックスかを見分けるための鍵。名前があれば名前、なければカラムの並び。
+    /// The key used to match an index between the old and new schemas: the name if any, otherwise the columns.
     pub fn key(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.columns.join(","))
     }
 }
 
-/// 外部キー。`t.references ..., foreign_key: true`、`t.foreign_key`、`add_foreign_key` から読む。
+/// A foreign key, read from `t.references ..., foreign_key: true`, `t.foreign_key`, and `add_foreign_key`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKey {
-    /// 参照先のテーブル。
+    /// The referenced table.
     pub to_table: String,
-    /// 参照元のカラム。`add_foreign_key` で `column:` を省くと、Rails が参照先から推測するので `None`。
+    /// The referencing column. `None` when `column:` is omitted from `add_foreign_key`, since Rails infers it from the referenced table.
     pub column: Option<String>,
     pub name: Option<String>,
-    /// `on_delete: :cascade` など、ほかの指定。値は Ruby のソースの文字列のまま持つ。
+    /// Other options such as `on_delete: :cascade`. Values are kept as Ruby source text.
     pub options: BTreeMap<String, String>,
     pub line: usize,
 }
 
 impl ForeignKey {
-    /// 前後のスキーマで同じ外部キーかを見分けるための鍵。名前、なければカラム、なければ参照先のテーブル。
+    /// The key used to match a foreign key between schemas: the name, else the column, else the referenced table.
     pub fn key(&self) -> String {
         self.name
             .clone()
@@ -104,7 +104,7 @@ impl ForeignKey {
     }
 }
 
-/// CHECK 制約。`t.check_constraint` と `add_check_constraint` から読む。
+/// A check constraint, read from `t.check_constraint` and `add_check_constraint`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckConstraint {
     pub expression: String,
@@ -114,7 +114,7 @@ pub struct CheckConstraint {
 }
 
 impl CheckConstraint {
-    /// 前後のスキーマで同じ制約かを見分けるための鍵。名前、なければ式。
+    /// The key used to match a constraint between schemas: the name, else the expression.
     pub fn key(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.expression.clone())
     }
@@ -122,12 +122,12 @@ impl CheckConstraint {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unknown {
-    /// 文のソース。テーブルの中の文なら `users: t.check_constraint ...` のようにテーブル名を前に付ける。
+    /// The statement's source. Statements inside a table are prefixed with the table name, like `users: t.check_constraint ...`.
     pub text: String,
     pub line: usize,
 }
 
-/// スキーマのファイルの中身を読む。
+/// Parses the contents of a schema file.
 pub fn parse(source: &str) -> Result<Schema> {
     let result = ruby_prism::parse(source.as_bytes());
     if let Some(error) = result.errors().next() {
@@ -157,7 +157,7 @@ fn read_top_level(node: &Node<'_>, schema: &mut Schema) {
             "add_index" => read_add_index(&call, schema),
             "add_foreign_key" => read_add_foreign_key(&call, schema),
             "add_check_constraint" => read_add_check_constraint(&call, schema),
-            // schema.rb の `ActiveRecord::Schema[7.1].define(version: ...) do ... end`
+            // `ActiveRecord::Schema[7.1].define(version: ...) do ... end` in schema.rb
             "define" => {
                 for statement in block_statements(&call)? {
                     read_top_level(&statement, schema);
@@ -199,7 +199,7 @@ fn read_create_table(call: &CallNode<'_>, schema: &mut Schema) -> Option<()> {
     Some(())
 }
 
-/// `create_table` のブロックの中の 1 文(`t.string "name"` など)を読む。
+/// Reads one statement inside a `create_table` block (such as `t.string "name"`).
 fn read_table_statement(node: &Node<'_>, table: &mut Table) -> Option<()> {
     let call = node.as_call_node()?;
     call.receiver()?;
@@ -275,11 +275,11 @@ fn read_table_statement(node: &Node<'_>, table: &mut Table) -> Option<()> {
                 &keywords,
             );
         }
-        // カラムの型ではない、まだ読まない呼び出し
+        // Calls that aren't column types and aren't supported yet
         "remove" | "remove_index" | "rename" | "change" => {
             return None;
         }
-        // それ以外は `t.string "name"` のような型名の呼び出しとして読む
+        // Anything else is read as a column type call like `t.string "name"`
         type_name => {
             if positional.is_empty() {
                 return None;
@@ -297,7 +297,7 @@ fn read_table_statement(node: &Node<'_>, table: &mut Table) -> Option<()> {
     Some(())
 }
 
-/// カラムを足す。`index: true` が付いていればインデックスも足す。
+/// Adds a column, and an index too if `index: true` is given.
 fn push_column(table: &mut Table, column: Column, keywords: &BTreeMap<String, Node<'_>>) {
     let line = column.line;
     match keywords.get("index").map(source_text).as_deref() {
@@ -325,18 +325,18 @@ fn read_add_index(call: &CallNode<'_>, schema: &mut Schema) -> Option<()> {
     let table_name = string_value(positional.first()?)?;
     let columns = string_list(positional.get(1)?)?;
     let index = index_from(columns, &keywords, line_of(&call.as_node()));
-    // テーブルより前に書かれていると付け先がないので、読めなかったものとして扱う
+    // Written before its table, so there is nothing to attach it to; treat it as unparsable
     schema.tables.get_mut(&table_name)?.indexes.push(index);
     Some(())
 }
 
-/// `add_foreign_key "users", "teams", column: "team_id"`。
+/// `add_foreign_key "users", "teams", column: "team_id"`.
 fn read_add_foreign_key(call: &CallNode<'_>, schema: &mut Schema) -> Option<()> {
     let (positional, keywords) = split_arguments(call);
     let table_name = string_value(positional.first()?)?;
     let to_table = string_value(positional.get(1)?)?;
     let foreign_key = foreign_key_from(to_table, &keywords, line_of(&call.as_node()));
-    // テーブルより前に書かれていると付け先がないので、読めなかったものとして扱う
+    // Written before its table, so there is nothing to attach it to; treat it as unparsable
     schema
         .tables
         .get_mut(&table_name)?
@@ -345,7 +345,7 @@ fn read_add_foreign_key(call: &CallNode<'_>, schema: &mut Schema) -> Option<()> 
     Some(())
 }
 
-/// `add_check_constraint "users", "age >= 0", name: "age_check"`。
+/// `add_check_constraint "users", "age >= 0", name: "age_check"`.
 fn read_add_check_constraint(call: &CallNode<'_>, schema: &mut Schema) -> Option<()> {
     let (positional, keywords) = split_arguments(call);
     let table_name = string_value(positional.first()?)?;
@@ -359,10 +359,10 @@ fn read_add_check_constraint(call: &CallNode<'_>, schema: &mut Schema) -> Option
     Some(())
 }
 
-/// `t.references` の `foreign_key:` の値を読む。
+/// Reads the `foreign_key:` value of `t.references`.
 ///
-/// `true` なら参照先は名前の複数形、`{ to_table: ... }` ならその指定。`false` なら外部キーはない(`Ok(None)`)。
-/// 読めない値なら `None` を返し、文ごと読めなかったものとして扱う。
+/// `true` references the plural of the name, `{ to_table: ... }` references that table, and `false` means no foreign key (`Ok(None)`).
+/// Returns `None` for unreadable values, so the whole statement is treated as unparsable.
 fn references_foreign_key(
     base: &str,
     column: &str,
@@ -420,7 +420,7 @@ fn check_constraint_from(
     }
 }
 
-/// `skip` 以外のキーワード引数を、ソースの文字列のまま集める。
+/// Collects keyword arguments other than `skip` as source text.
 fn other_options(keywords: &BTreeMap<String, Node<'_>>, skip: &[&str]) -> BTreeMap<String, String> {
     keywords
         .iter()
@@ -566,7 +566,7 @@ add_foreign_key "users", "teams", column: "team_id", name: "fk_users_teams"
                 .map(String::as_str),
             Some(":cascade")
         );
-        // 外部キーはカラムの属性として持たない(持つと、付け外しがカラムの変更に見える)
+        // Foreign keys aren't kept as column options (otherwise adding or removing one would look like a column change)
         assert_eq!(
             users.column("group_id").unwrap().option("foreign_key"),
             None

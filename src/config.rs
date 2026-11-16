@@ -1,10 +1,10 @@
-//! 設定ファイル(`.miglint.yml`)を読む。
+//! Reads the config file (`.miglint.yml`).
 //!
 //! ```yaml
 //! ignore:
 //!   - rule: remove-column
 //!     target: users.nickname
-//!     reason: 管理画面でしか使っておらず、デプロイ中のエラーを許容する
+//!     reason: Only used in the admin panel; errors during deploy are acceptable
 //! ```
 
 use std::path::Path;
@@ -14,31 +14,31 @@ use serde::Deserialize;
 
 use crate::rules::{Finding, RULES};
 
-/// 設定ファイルの名前。リポジトリの根に置く。
+/// The config file name. Placed at the repository root.
 pub const FILE_NAME: &str = ".miglint.yml";
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// 止める結果の一覧。
+    /// The results to ignore.
     #[serde(default)]
     pub ignore: Vec<Ignore>,
 }
 
-/// 結果を 1 つ止める指定。
+/// One entry that ignores a result.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Ignore {
-    /// 規則の ID(`remove-column` など)。
+    /// The rule ID (such as `remove-column`).
     pub rule: String,
-    /// 対象。カラムなら `テーブル.カラム`、テーブルなら `テーブル`、インデックスなら `テーブル.インデックスの鍵`。
+    /// The target: `table.column` for columns, `table` for tables, `table.index_key` for indexes.
     pub target: String,
-    /// なぜ止めるのか。レビューで見えるように必須にしている。
+    /// Why it is ignored. Required so that reviewers can see it.
     pub reason: String,
 }
 
 impl Config {
-    /// 設定ファイルを読む。ファイルがなければ既定の設定(何も止めない)。
+    /// Reads the config file. Without a file, returns the default (ignores nothing).
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -77,7 +77,7 @@ impl Config {
         Ok(config)
     }
 
-    /// この結果を止めるか。
+    /// Whether this finding is ignored.
     pub fn ignores(&self, finding: &Finding) -> bool {
         let Some(target) = finding.target.as_deref() else {
             return false;

@@ -1,18 +1,18 @@
-//! 前後 2 つのスキーマを比べて、共通の操作(`Operation`)の並びにする。
+//! Compares two schemas and turns the difference into a list of common operations (`Operation`).
 //!
-//! 規則はこの操作だけを見る。入力の種類(Schemafile、マイグレーションなど)を増やしても、
-//! 規則は書き直さずに済むようにするため。
+//! Rules only look at these operations, so that adding new kinds of input (Schemafile, migrations, ...)
+//! does not require rewriting the rules.
 
 use std::collections::BTreeSet;
 
 use crate::schema::{CheckConstraint, Column, ForeignKey, Index, Schema, Table, Unknown};
 
-/// 位置が前後どちらのファイルを指すか。
+/// Which file, old or new, a location points to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
-    /// 変更前(PR の元)。消えたものはこちらの行を指す。
+    /// Before the change (the PR base). Removed things point to lines here.
     Old,
-    /// 変更後。足したもの・変えたものはこちらの行を指す。
+    /// After the change. Added and changed things point to lines here.
     New,
 }
 
@@ -37,9 +37,9 @@ pub enum Operation {
     },
     RemoveColumn {
         table: String,
-        /// 消したカラム(行は変更前のファイルのもの)。
+        /// The removed column (its line is in the old file).
         column: Column,
-        /// 変更後のファイルでの、そのテーブルの `create_table` の行。消した行は変更後にないので、代わりに指す。
+        /// The table's `create_table` line in the new file. The removed line is not in the new file, so this is pointed to instead.
         table_line: usize,
     },
     RenameColumn {
@@ -58,9 +58,9 @@ pub enum Operation {
     },
     RemoveIndex {
         table: String,
-        /// 消したインデックス(行は変更前のファイルのもの)。
+        /// The removed index (its line is in the old file).
         index: Index,
-        /// 変更後のファイルでの、そのテーブルの `create_table` の行。
+        /// The table's `create_table` line in the new file.
         table_line: usize,
     },
     AddForeignKey {
@@ -69,9 +69,9 @@ pub enum Operation {
     },
     RemoveForeignKey {
         table: String,
-        /// 消した外部キー(行は変更前のファイルのもの)。
+        /// The removed foreign key (its line is in the old file).
         foreign_key: ForeignKey,
-        /// 変更後のファイルでの、そのテーブルの `create_table` の行。
+        /// The table's `create_table` line in the new file.
         table_line: usize,
     },
     AddCheckConstraint {
@@ -80,12 +80,12 @@ pub enum Operation {
     },
     RemoveCheckConstraint {
         table: String,
-        /// 消した CHECK 制約(行は変更前のファイルのもの)。
+        /// The removed check constraint (its line is in the old file).
         check: CheckConstraint,
-        /// 変更後のファイルでの、そのテーブルの `create_table` の行。
+        /// The table's `create_table` line in the new file.
         table_line: usize,
     },
-    /// 読めなかった文が増えた・減った。中身が分からないので、変わったことだけを伝える。
+    /// An unparsable statement was added or removed. Its meaning is unknown, so only the change itself is reported.
     UnknownChange {
         unknown: Unknown,
         side: Side,
@@ -93,10 +93,10 @@ pub enum Operation {
 }
 
 impl Operation {
-    /// 設定ファイルで止めるときに指定する対象。カラムなら `テーブル.カラム`、テーブルなら `テーブル`、
-    /// インデックスなら `テーブル.インデックスの鍵`(名前、なければカラムを `,` でつないだもの)。
-    /// 外部キーと CHECK 制約も `テーブル.鍵`(`ForeignKey::key`、`CheckConstraint::key`)。
-    /// 読めなかった文は対象を決められないので `None`(止められない)。
+    /// The target used to ignore this in the config file: `table.column` for columns, `table` for tables,
+    /// and `table.index_key` for indexes (the name, or the columns joined by `,`).
+    /// Foreign keys and check constraints are also `table.key` (`ForeignKey::key`, `CheckConstraint::key`).
+    /// Unparsable statements have no target, so this is `None` (they can't be ignored).
     pub fn target(&self) -> Option<String> {
         match self {
             Self::CreateTable { table, .. } | Self::DropTable { table, .. } => Some(table.clone()),
@@ -121,7 +121,7 @@ impl Operation {
         }
     }
 
-    /// 結果を出すときに指す場所。
+    /// The location to point to when reporting.
     pub fn location(&self) -> (Side, usize) {
         match self {
             Self::CreateTable { line, .. } | Self::RenameTable { line, .. } => (Side::New, *line),
@@ -141,10 +141,10 @@ impl Operation {
         }
     }
 
-    /// 変更後のファイルで指す行。PR の差分に注釈を付けるときに使う。
+    /// The line in the new file. Used to annotate the PR diff.
     ///
-    /// 変更前の行を指す操作は、その行が変更後のファイルにないので付け替える。
-    /// カラムやインデックスの削除はテーブルの行、テーブルの削除など付け替え先がないものは `None`(ファイル全体)。
+    /// Operations that point to a line in the old file are moved, because that line is not in the new file:
+    /// removed columns and indexes go to the table's line, and things with nowhere to go, such as dropped tables, are `None` (the whole file).
     pub fn new_line(&self) -> Option<usize> {
         match self {
             Self::RemoveColumn { table_line, .. }
@@ -159,7 +159,7 @@ impl Operation {
     }
 }
 
-/// `old` から `new` への変更を、操作の並びにする。
+/// Turns the change from `old` to `new` into a list of operations.
 pub fn diff(old: &Schema, new: &Schema) -> Vec<Operation> {
     let mut operations = Vec::new();
     let mut matched_old = BTreeSet::new();
@@ -315,9 +315,9 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
     );
 }
 
-/// 鍵で対応を取り、足したものと消したものを返す。
+/// Matches items by key and returns the added and removed ones.
 ///
-/// 同じ鍵でも中身が変わっていれば(`same` が偽なら)、消して足したものとして扱う。
+/// If an item with the same key changed (`same` is false), it is treated as removed and added.
 fn diff_keyed<T: Clone>(
     old: &[T],
     new: &[T],
@@ -374,7 +374,7 @@ mod tests {
         diff(&parse(old).unwrap(), &parse(new).unwrap())
     }
 
-    /// 操作を短い文字列にして、テストで比べやすくする。
+    /// Turns an operation into a short string so tests can compare it easily.
     fn summarize(operations: &[Operation]) -> Vec<String> {
         operations
             .iter()
