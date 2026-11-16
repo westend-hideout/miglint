@@ -1,17 +1,17 @@
-//! 操作ごとに危険かを判定する。
+//! Decides whether each operation is dangerous.
 //!
-//! 区分:
-//! - A. データの量に関係なく危険 → エラー
-//! - B. DB の版で決まる → まだ扱わない(版の設定を入れるときに足す)
-//! - C. データの量で決まる → 警告と、確かめ方を示す
+//! Categories:
+//! - A. Dangerous regardless of data size -> error
+//! - B. Depends on the database version -> not handled yet (to be added with a version setting)
+//! - C. Depends on data size -> warning, with a way to check
 //!
-//! 規則の ID は、使う人が警告を止めるときに書くので、一度決めたら変えない。
+//! Rule IDs are written by users to ignore results, so never change them once released.
 
 use crate::diff::{Operation, Side};
 use crate::models::IgnoredStatus;
 use crate::schema::Column;
 
-/// すべての規則の ID。設定ファイルの書き間違いを見つけるのに使う。
+/// All rule IDs. Used to catch typos in the config file.
 pub const RULES: [&str; 15] = [
     "remove-column",
     "rename-column",
@@ -32,11 +32,11 @@ pub const RULES: [&str; 15] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
-    /// 止めるべきもの。終了コードを 1 にする。
+    /// Should be blocked. Makes the exit code 1.
     Error,
-    /// 状況によっては危険なもの。
+    /// Dangerous in some situations.
     Warning,
-    /// 読めなかったので判定できないもの。
+    /// Couldn't be parsed, so it can't be decided.
     Unknown,
 }
 
@@ -44,19 +44,19 @@ pub enum Severity {
 pub struct Finding {
     pub rule: &'static str,
     pub severity: Severity,
-    /// 設定ファイルで止めるときの対象(`users.nickname` など)。`None` なら止められない。
+    /// The target used to ignore this in the config file (such as `users.nickname`). `None` if it can't be ignored.
     pub target: Option<String>,
     pub title: String,
     pub help: String,
     pub side: Side,
     pub line: usize,
-    /// 変更後のファイルで指す行。PR の差分に注釈を付けるときに使う。`None` ならファイル全体。
+    /// The line in the new file, used to annotate the PR diff. `None` means the whole file.
     pub new_line: Option<usize>,
 }
 
-/// 操作の並びを判定する。
+/// Checks a list of operations.
 ///
-/// `ignored_status` は、`(テーブル, カラム)` を受け取り、ignored_columns がデプロイ済みかを返す。
+/// `ignored_status` takes `(table, column)` and returns whether ignored_columns is deployed.
 pub fn check(
     operations: &[Operation],
     ignored_status: impl Fn(&str, &str) -> IgnoredStatus,
@@ -71,7 +71,7 @@ pub fn check(
         .collect()
 }
 
-/// 操作の場所と止めるときの対象を付けて、結果を作る。
+/// Builds a finding with the operation's location and ignore target.
 fn new_finding(
     operation: &Operation,
     rule: &'static str,
@@ -79,7 +79,7 @@ fn new_finding(
     title: String,
     help: String,
 ) -> Finding {
-    // RULES に入れ忘れると、設定ファイルでその規則を止められなくなる
+    // A rule missing from RULES couldn't be ignored in the config file
     debug_assert!(RULES.contains(&rule), "{rule} is not in RULES");
     let (side, line) = operation.location();
     Finding {
@@ -94,7 +94,7 @@ fn new_finding(
     }
 }
 
-/// 列が 4 つ以上の非ユニークのインデックス。危険ではないが、効果が薄いことが多い(strong_migrations の推奨に合わせた)。
+/// Non-unique indexes with more than three columns. Not dangerous, but rarely effective (following strong_migrations' recommendation).
 fn check_index_columns(operation: &Operation) -> Option<Finding> {
     let Operation::AddIndex { table, index } = operation else {
         return None;
@@ -219,7 +219,7 @@ fn check_one(
             ),
         )),
         Operation::AddColumn { table, column } => check_add_column(table, column, finding),
-        // 外部キーと CHECK 制約を外すのは、既存の行を検査しないので扱わない
+        // Removing foreign keys and check constraints doesn't validate existing rows, so it isn't reported
         Operation::CreateTable { .. }
         | Operation::RemoveIndex { .. }
         | Operation::RemoveForeignKey { .. }
@@ -227,7 +227,7 @@ fn check_one(
     }
 }
 
-/// 既存のテーブルへのカラムの追加。MySQL で書き込みを止めるものだけを報告する。
+/// Adding a column to an existing table. Only cases that block writes on MySQL are reported.
 fn check_add_column(
     table: &str,
     column: &Column,
@@ -251,8 +251,8 @@ fn check_add_column(
         ));
     }
 
-    // Rails は MySQL の式の既定値を `-> { "(now())" }` のように括弧付きで書き出す。
-    // 括弧のない `CURRENT_TIMESTAMP` などは式の既定値ではなく、INSTANT で足せる(手元の 8.0.46 で確かめた)
+    // Rails dumps MySQL expression defaults in parentheses, like `-> { "(now())" }`.
+    // `CURRENT_TIMESTAMP` and the like without parentheses aren't expression defaults and can be added with INSTANT (verified on MySQL 8.0.46)
     if let Some(expression) = &column.default_function
         && expression.trim_start().starts_with('(')
     {
@@ -474,7 +474,7 @@ t.check_constraint "age >= 0", name: "age_check""#,
             ),
             [("add-stored-generated-column", Severity::Warning)]
         );
-        // VIRTUAL の生成列は INSTANT で足せる
+        // VIRTUAL generated columns can be added with INSTANT
         assert_eq!(
             check_sources(
                 &before,
@@ -482,7 +482,7 @@ t.check_constraint "age >= 0", name: "age_check""#,
             ),
             []
         );
-        // 新しいテーブルなら行がないので問題ない
+        // A new table has no rows, so this is fine
         assert_eq!(
             check_sources("", &with(r#"t.integer "seq", auto_increment: true"#)),
             []
@@ -494,7 +494,7 @@ t.check_constraint "age >= 0", name: "age_check""#,
         let before = users(r#"t.string "name""#);
         let with = |line: &str| users(&format!("t.string \"name\"\n{line}"));
 
-        // 括弧で囲んだ式の既定値は、MySQL 8.0 で COPY になる(手元の 8.0.46 で確かめた)
+        // Parenthesized expression defaults use COPY on MySQL 8.0 (verified on 8.0.46)
         assert_eq!(
             check_sources(
                 &before,
@@ -502,7 +502,7 @@ t.check_constraint "age >= 0", name: "age_check""#,
             ),
             [("add-expression-default-column", Severity::Warning)]
         );
-        // 括弧のない CURRENT_TIMESTAMP は式の既定値ではなく、INSTANT で足せる
+        // CURRENT_TIMESTAMP without parentheses isn't an expression default and can be added with INSTANT
         assert_eq!(
             check_sources(
                 &before,
@@ -510,7 +510,7 @@ t.check_constraint "age >= 0", name: "age_check""#,
             ),
             []
         );
-        // ふつうの値の既定値も INSTANT で足せる
+        // Plain literal defaults can also be added with INSTANT
         assert_eq!(
             check_sources(&before, &with(r#"t.integer "count", default: 0"#)),
             []

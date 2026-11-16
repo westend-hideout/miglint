@@ -1,4 +1,4 @@
-//! Prism の構文木を扱う小さな道具。スキーマのファイルとモデルの両方で使う。
+//! Small helpers for Prism syntax trees, used for both schema files and models.
 
 use std::collections::BTreeMap;
 
@@ -8,7 +8,7 @@ pub(crate) fn method_name(call: &CallNode<'_>) -> String {
     String::from_utf8_lossy(call.name().as_slice()).into_owned()
 }
 
-/// 呼び出しの引数を、位置引数とキーワード引数に分ける。
+/// Splits a call's arguments into positional and keyword arguments.
 pub(crate) fn split_arguments<'pr>(
     call: &CallNode<'pr>,
 ) -> (Vec<Node<'pr>>, BTreeMap<String, Node<'pr>>) {
@@ -33,7 +33,7 @@ pub(crate) fn split_arguments<'pr>(
     (positional, keywords)
 }
 
-/// `{ to_table: "x", on_delete: :cascade }` のようなハッシュの中身。ハッシュでなければ `None`。
+/// The entries of a hash like `{ to_table: "x", on_delete: :cascade }`. `None` if it isn't a hash.
 pub(crate) fn hash_entries<'pr>(node: &Node<'pr>) -> Option<BTreeMap<String, Node<'pr>>> {
     let hash = node.as_hash_node()?;
     let mut entries = BTreeMap::new();
@@ -44,7 +44,7 @@ pub(crate) fn hash_entries<'pr>(node: &Node<'pr>) -> Option<BTreeMap<String, Nod
     Some(entries)
 }
 
-/// `-> { "CURRENT_TIMESTAMP" }` のように、文字列 1 つだけを返すラムダの、その文字列。
+/// The string returned by a lambda whose body is a single string, like `-> { "CURRENT_TIMESTAMP" }`.
 pub(crate) fn lambda_string(node: &Node<'_>) -> Option<String> {
     let body = node.as_lambda_node()?.body()?;
     let statements: Vec<_> = body.as_statements_node()?.body().iter().collect();
@@ -54,7 +54,7 @@ pub(crate) fn lambda_string(node: &Node<'_>) -> Option<String> {
     }
 }
 
-/// `do ... end` の中の文。ブロックがなければ `None`、中身が空なら空の `Vec`。
+/// The statements inside `do ... end`. `None` if there is no block, an empty `Vec` if the block is empty.
 pub(crate) fn block_statements<'pr>(call: &CallNode<'pr>) -> Option<Vec<Node<'pr>>> {
     let block = call.block()?.as_block_node()?;
     let Some(body) = block.body() else {
@@ -63,7 +63,7 @@ pub(crate) fn block_statements<'pr>(call: &CallNode<'pr>) -> Option<Vec<Node<'pr
     Some(body.as_statements_node()?.body().iter().collect())
 }
 
-/// `"users"` や `:users` の中身。
+/// The value of `"users"` or `:users`.
 pub(crate) fn string_value(node: &Node<'_>) -> Option<String> {
     if let Some(string) = node.as_string_node() {
         return Some(String::from_utf8_lossy(string.unescaped()).into_owned());
@@ -74,7 +74,7 @@ pub(crate) fn string_value(node: &Node<'_>) -> Option<String> {
     None
 }
 
-/// `["a", "b"]` か `"a"` を、文字列の並びにする。
+/// Turns `["a", "b"]` or `"a"` into a list of strings.
 pub(crate) fn string_list(node: &Node<'_>) -> Option<Vec<String>> {
     if let Some(array) = node.as_array_node() {
         return array

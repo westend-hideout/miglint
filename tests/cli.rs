@@ -1,4 +1,4 @@
-//! CLI として動かしたときの出力と終了コードを確かめる。
+//! Checks the output and exit code when run as a CLI.
 
 use std::path::Path;
 use std::process::Command;
@@ -29,7 +29,7 @@ fn miglint(args: &[&str]) -> Output {
     miglint_in(Path::new(env!("CARGO_MANIFEST_DIR")), args)
 }
 
-// ---- --old でファイル同士を比べる ----
+// ---- --old: compare two files ----
 
 #[test]
 fn reports_dangerous_changes_and_exits_with_1() {
@@ -88,9 +88,9 @@ fn exits_with_2_when_a_file_cannot_be_read() {
     );
 }
 
-// ---- git から変更前のファイルを取る ----
+// ---- read the old file from git ----
 
-/// 一時ディレクトリに git のリポジトリを作る。
+/// Creates a git repository in a temporary directory.
 struct TempRepo {
     dir: tempfile::TempDir,
 }
@@ -147,7 +147,7 @@ fn compares_with_the_default_branch_by_default() {
     repo.write("db/Schemafile", USERS_WITH_NICKNAME);
     repo.commit_all("init");
     repo.git(&["switch", "--quiet", "-c", "feature"]);
-    // commit していない作業中の変更も検査する
+    // Uncommitted changes in the working tree are checked too
     repo.write("db/Schemafile", USERS_WITHOUT_NICKNAME);
 
     let out = miglint_in(repo.path(), &[]);
@@ -172,7 +172,7 @@ fn ignores_changes_made_on_the_base_after_branching() {
     repo.write("db/Schemafile", USERS_WITH_NICKNAME);
     repo.commit_all("init");
     repo.git(&["switch", "--quiet", "-c", "feature"]);
-    // ブランチを切った後に main で nickname を消しても、feature の変更ではない
+    // Removing nickname on main after branching off is not a change made by feature
     repo.git(&["switch", "--quiet", "main"]);
     repo.write("db/Schemafile", USERS_WITHOUT_NICKNAME);
     repo.commit_all("remove nickname on main");
@@ -241,13 +241,13 @@ fn rejects_an_unknown_base() {
     );
 }
 
-// ---- ignored_columns がデプロイ済みかを確かめる ----
+// ---- check that ignored_columns is deployed ----
 
 const USER_MODEL: &str = "class User < ApplicationRecord\nend\n";
 const USER_MODEL_IGNORING_NICKNAME: &str =
     "class User < ApplicationRecord\n  self.ignored_columns += [\"nickname\"]\nend\n";
 
-/// main にスキーマとモデルを commit し、feature ブランチで nickname を消す。
+/// Commits a schema and a model on main, then removes nickname on a feature branch.
 fn repo_removing_nickname(model_on_main: &str, model_on_feature: &str) -> TempRepo {
     let repo = TempRepo::new();
     repo.write("db/Schemafile", USERS_WITH_NICKNAME);
@@ -317,7 +317,7 @@ fn explains_when_no_model_uses_the_table() {
     );
 }
 
-// ---- 設定ファイルで結果を止める ----
+// ---- ignore results in the config file ----
 
 #[test]
 fn suppresses_findings_listed_in_the_config() {
@@ -374,7 +374,7 @@ fn rejects_a_broken_config() {
 fn annotates_removed_columns_on_the_table_line_of_the_new_file() {
     let repo = repo_removing_nickname(USER_MODEL, USER_MODEL);
 
-    // サブディレクトリから動かしても、注釈のパスはリポジトリの根から
+    // Annotation paths are relative to the repository root, even when run from a subdirectory
     let out = miglint_in(
         &repo.path().join("db"),
         &["Schemafile", "--base", "main", "--format", "github"],

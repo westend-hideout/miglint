@@ -135,3 +135,14 @@ jobs:
 - Only schema files are read. Rails migration files (`db/migrate`) are not supported yet
 - Rules don't take the database version or table size into account yet. For example, `add-index` is always a warning
 - Drift between the production database and the schema file is out of scope. Use `ridgepole --dry-run` for that
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in miglint by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

@@ -1,7 +1,7 @@
-//! Rails のモデル(app/models)を読み、テーブルごとの ignored_columns を取り出す。
+//! Reads Rails models (app/models) and extracts ignored_columns per table.
 //!
-//! カラムを消す前に「ignored_columns に足してデプロイ済みか」を確かめるために使う。
-//! デプロイ済みかは、git の分岐点の時点のモデルに書かれているかで判断する。
+//! Used to check, before a column is removed, that it was added to ignored_columns and deployed.
+//! "Deployed" means it is present in the model at the git merge base.
 
 use std::collections::BTreeSet;
 
@@ -9,14 +9,14 @@ use ruby_prism::Node;
 
 use crate::ruby::{line_of, source_text, split_arguments, string_list};
 
-/// モデルのクラス 1 つ。
+/// One model class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
-    /// リポジトリの根からの相対パス。
+    /// The path relative to the repository root.
     pub path: String,
-    /// `Admin::User` のような、ソースに書かれたままのクラス名。
+    /// The class name as written in the source, such as `Admin::User`.
     pub class_name: String,
-    /// `self.table_name` があればそれ、なければクラス名から推測したテーブル名。
+    /// `self.table_name` if present, otherwise the table name inferred from the class name.
     pub table: String,
     pub ignored: Ignored,
     pub line: usize,
@@ -25,7 +25,7 @@ pub struct Model {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ignored {
     Columns(BTreeSet<String>),
-    /// 変数やメソッドで組み立てているなどで、静的には読めない。
+    /// Can't be read statically, e.g. because it is built with variables or methods.
     Unreadable,
 }
 
@@ -35,7 +35,7 @@ impl Ignored {
     }
 }
 
-/// モデルのファイルを読み、中のクラスを取り出す。Ruby として読めなければ空。
+/// Parses a model file and extracts its classes. Empty if it isn't valid Ruby.
 pub fn parse_models(path: &str, source: &str) -> Vec<Model> {
     let result = ruby_prism::parse(source.as_bytes());
     if result.errors().next().is_some() {
@@ -125,7 +125,7 @@ fn collect_classes(path: &str, node: &Node<'_>, models: &mut Vec<Model>) {
         }
     }
 
-    // 読めた書き方より多く ignored_columns が出てくるなら、読めない書き方が混ざっている
+    // If ignored_columns appears more often than the forms we could read, some unreadable form is mixed in
     if body_text.matches("ignored_columns").count() > recognized {
         model.ignored = Ignored::Unreadable;
     }
@@ -138,7 +138,7 @@ fn collect_classes(path: &str, node: &Node<'_>, models: &mut Vec<Model>) {
     }
 }
 
-/// `["a", "b"]`、`%w[a b]`、`%i[a b]`、それらに `.freeze` を付けたもの。
+/// `["a", "b"]`, `%w[a b]`, `%i[a b]`, optionally with `.freeze`.
 fn columns_of(node: &Node<'_>) -> Option<BTreeSet<String>> {
     if let Some(call) = node.as_call_node()
         && call.name().as_slice() == b"freeze"
@@ -154,10 +154,10 @@ fn body_statements<'pr>(body: Option<Node<'pr>>) -> Vec<Node<'pr>> {
         .unwrap_or_default()
 }
 
-// ---- クラス名からテーブル名を推測する ----
+// ---- infer table names from class names ----
 
-/// `OrderItem` → `order_items`。Rails の既定の規則のうち、よく使うものだけを真似る。
-/// 外れる場合は、モデルに `self.table_name` を書けば確実に見つけられる。
+/// `OrderItem` -> `order_items`. Mimics only the commonly used parts of Rails' default rules.
+/// If the guess is wrong, adding `self.table_name` to the model makes it reliable.
 pub fn table_name_for(class_name: &str) -> String {
     let underscored = underscore(class_name);
     match underscored.rsplit_once('_') {
@@ -256,28 +256,28 @@ pub(crate) fn pluralize(word: &str) -> String {
     format!("{word}s")
 }
 
-// ---- デプロイ済みかの判定 ----
+// ---- deciding whether it is deployed ----
 
-/// カラムの削除について、ignored_columns がデプロイ済みかどうか。
+/// Whether ignored_columns is deployed for a column removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IgnoredStatus {
-    /// 確かめていない(`--old` でファイル同士を比べたときなど)。
+    /// Not checked (e.g. when comparing files with `--old`).
     NotChecked,
-    /// テーブルを使うモデルが見つからない。
+    /// No model uses the table.
     NoModel,
-    /// テーブルを使うすべてのモデルで、分岐点の時点から ignored_columns にある。安全。
+    /// In ignored_columns at the merge base in every model that uses the table. Safe.
     Deployed,
-    /// この変更で ignored_columns に足したが、まだデプロイされていない。
+    /// Added to ignored_columns in this change, but not deployed yet.
     AddedInThisChange { model: String },
-    /// ignored_columns にない。
+    /// Not in ignored_columns.
     Missing { model: String },
-    /// ignored_columns を静的に読めない。
+    /// ignored_columns can't be read statically.
     Unreadable { model: String },
 }
 
-/// `table.column` を消してよいかを判定する。
+/// Decides whether `table.column` can be removed.
 ///
-/// `new_models` は作業中のモデル。`base_models_of` はパスを受け取り、分岐点の時点のそのファイルのモデルを返す。
+/// `new_models` are the working tree's models. `base_models_of` takes a path and returns that file's models at the merge base.
 pub fn ignored_status(
     table: &str,
     column: &str,
@@ -318,7 +318,7 @@ pub fn ignored_status(
     worst
 }
 
-/// 複数のモデルがあるとき、どれを報告するかの順位(大きいほど深刻)。
+/// Priority for choosing which model to report when there are several (higher is more severe).
 fn rank(status: &IgnoredStatus) -> u8 {
     match status {
         IgnoredStatus::Deployed => 0,

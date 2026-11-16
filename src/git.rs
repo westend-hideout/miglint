@@ -1,20 +1,20 @@
-//! 変更前のスキーマを git から取り出す。
+//! Reads the old schema from git.
 //!
-//! git のライブラリには頼らず、`git` コマンドを呼ぶ。CI でも手元でも git は入っているので、
-//! 依存を増やさずに済むため。
+//! Calls the `git` command instead of using a git library. git is installed both in CI and locally,
+//! so this avoids an extra dependency.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-/// git のリポジトリ。
+/// A git repository.
 pub struct Repo {
     root: PathBuf,
 }
 
 impl Repo {
-    /// `dir` を含むリポジトリを探す。
+    /// Finds the repository containing `dir`.
     pub fn discover(dir: &Path) -> Result<Self> {
         let root = git(dir, &["rev-parse", "--show-toplevel"])
             .context("run inside a git repository, or pass the old file with --old")?;
@@ -25,10 +25,10 @@ impl Repo {
         Ok(Self { root })
     }
 
-    /// 比べる相手の commit を決める。`base` と HEAD の分岐点(merge-base)を返す。
+    /// Decides the commit to compare against: the merge base of `base` and HEAD.
     ///
-    /// `base` を省略すると、origin の既定のブランチ、`origin/main`、`origin/master`、`main`、`master` の順に探す。
-    /// 分岐点を使うのは、ブランチを切った後に base 側に入った変更を、取り消しとして数えないため。
+    /// If `base` is omitted, tries origin's default branch, `origin/main`, `origin/master`, `main`, then `master`.
+    /// The merge base is used so that changes merged into the base after branching off aren't counted as reverts.
     pub fn merge_base(&self, base: Option<&str>) -> Result<Base> {
         let name = match base {
             Some(name) => {
@@ -47,12 +47,12 @@ impl Repo {
         })
     }
 
-    /// `commit` の時点の `path` の中身。その時点にファイルがなければ `None`。
+    /// The contents of `path` at `commit`. `None` if the file didn't exist then.
     pub fn show(&self, commit: &str, path: &Path) -> Result<Option<String>> {
         self.show_relative(commit, &self.relative(path)?)
     }
 
-    /// `commit` の時点の、リポジトリの根からの相対パス `relative` の中身。なければ `None`。
+    /// The contents of `relative` (relative to the repository root) at `commit`. `None` if it doesn't exist.
     pub fn show_relative(&self, commit: &str, relative: &str) -> Result<Option<String>> {
         let spec = format!("{commit}:{relative}");
         if git(&self.root, &["cat-file", "-e", &spec]).is_err() {
@@ -61,12 +61,12 @@ impl Repo {
         git(&self.root, &["show", &spec]).map(Some)
     }
 
-    /// リポジトリの根。
+    /// The repository root.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// リポジトリの根からの相対パス(git の書き方で `/` 区切り)。
+    /// The path relative to the repository root (`/`-separated, as git writes it).
     pub fn relative(&self, path: &Path) -> Result<String> {
         let absolute = path
             .canonicalize()
@@ -118,15 +118,15 @@ impl Repo {
     }
 }
 
-/// 比べる相手。
+/// What to compare against.
 pub struct Base {
-    /// 使う人が指定した名前(`origin/main` など)。結果の表示に使う。
+    /// The name the user gave (such as `origin/main`). Used in the output.
     pub name: String,
-    /// 分岐点の commit。
+    /// The merge base commit.
     pub commit: String,
 }
 
-/// `git` を `dir` で動かし、標準出力を返す。失敗したら標準エラーの中身をエラーにする。
+/// Runs `git` in `dir` and returns stdout. On failure, returns stderr as the error.
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .arg("-C")

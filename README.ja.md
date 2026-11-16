@@ -135,3 +135,12 @@ jobs:
 - 読むのはスキーマのファイルだけ。Rails のマイグレーションのファイル(`db/migrate`)はまだ扱わない
 - 規則はまだ DB の版やテーブルの大きさを考えない。例えば `add-index` は常に警告になる
 - 本番の DB とスキーマのファイルのずれは対象外。`ridgepole --dry-run` などを使う
+
+## ライセンス
+
+次のどちらかを選んで使える。
+
+- Apache License, Version 2.0([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license([LICENSE-MIT](LICENSE-MIT))
+
+特に断らない限り、miglint に取り込むために送った貢献(Apache-2.0 の定義による)は、追加の条件なしに上の 2 つのライセンスの下で提供したものとする。
