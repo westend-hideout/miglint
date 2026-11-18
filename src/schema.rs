@@ -75,9 +75,19 @@ pub struct Index {
 }
 
 impl Index {
-    /// The key used to match an index between the old and new schemas: the name if any, otherwise the columns.
+    /// The target used to ignore this index in the config file: the name if any, otherwise the columns.
     pub fn key(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.columns.join(","))
+    }
+
+    /// The key used to match an index between the old and new schemas.
+    ///
+    /// An unnamed index gets the name Rails gives it by default (`index_users_on_team_id`), so that
+    /// `t.references "team"` matches the named `t.index` that an export writes for it.
+    pub fn match_key(&self, table: &str) -> String {
+        self.name
+            .clone()
+            .unwrap_or_else(|| format!("index_{table}_on_{}", self.columns.join("_and_")))
     }
 }
 
@@ -95,12 +105,38 @@ pub struct ForeignKey {
 }
 
 impl ForeignKey {
-    /// The key used to match a foreign key between schemas: the name, else the column, else the referenced table.
+    /// The target used to ignore this foreign key in the config file: the name, else the column, else the referenced table.
     pub fn key(&self) -> String {
         self.name
             .clone()
             .or_else(|| self.column.clone())
             .unwrap_or_else(|| self.to_table.clone())
+    }
+
+    /// The key used to match a foreign key between the old and new schemas.
+    ///
+    /// Without a name, a column that Rails would infer from the referenced table (`team_id` for `teams`)
+    /// is treated the same as an omitted column, so that `t.references "team", foreign_key: true` matches
+    /// the `add_foreign_key "users", "teams"` that an export writes for it.
+    pub fn match_key(&self) -> String {
+        match &self.name {
+            Some(name) => format!("name:{name}"),
+            None => self.column_key(),
+        }
+    }
+
+    /// The referencing column, with a column that Rails would infer written the same as an omitted one.
+    pub fn column_key(&self) -> String {
+        match &self.column {
+            Some(column) if !self.is_default_column(column) => format!("column:{column}"),
+            _ => format!("to_table:{}", self.to_table),
+        }
+    }
+
+    fn is_default_column(&self, column: &str) -> bool {
+        column
+            .strip_suffix("_id")
+            .is_some_and(|base| pluralize(base) == self.to_table)
     }
 }
 
@@ -114,10 +150,73 @@ pub struct CheckConstraint {
 }
 
 impl CheckConstraint {
-    /// The key used to match a constraint between schemas: the name, else the expression.
+    /// The target used to ignore this constraint in the config file: the name, else the expression.
     pub fn key(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.expression.clone())
     }
+
+    /// The key used to match a constraint between the old and new schemas: the name, else the normalized expression.
+    pub fn match_key(&self) -> String {
+        match &self.name {
+            Some(name) => format!("name:{name}"),
+            None => format!("expression:{}", self.normalized_expression()),
+        }
+    }
+
+    /// The expression in a form that ignores how MySQL rewrites it when it is dumped.
+    ///
+    /// MySQL stores `age >= 0 AND name IN ('a')` as ``(`age` >= 0) and (`name` in (_utf8mb4'a'))``.
+    /// Outside string literals, this drops whitespace, backquotes, parentheses, and charset introducers,
+    /// and lowercases the rest. Dropping parentheses can hide a change in grouping alone, which is rare.
+    pub fn normalized_expression(&self) -> String {
+        normalize_sql_expression(&self.expression)
+    }
+}
+
+fn normalize_sql_expression(expression: &str) -> String {
+    let chars: Vec<char> = expression.chars().collect();
+    let mut normalized = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' | '"' => {
+                // Copy the string literal as is, including escaped characters
+                normalized.push(c);
+                i += 1;
+                while i < chars.len() {
+                    normalized.push(chars[i]);
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        normalized.push(chars[i + 1]);
+                        i += 1;
+                    } else if chars[i] == c {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            // A charset introducer such as `_utf8mb4'a'`
+            '_' if !is_word_char(i.checked_sub(1).map(|p| chars[p])) => {
+                let end = (i + 1..chars.len())
+                    .find(|&j| !chars[j].is_ascii_alphanumeric())
+                    .unwrap_or(chars.len());
+                if end > i + 1 && chars.get(end) == Some(&'\'') {
+                    i = end;
+                    continue;
+                }
+                normalized.push(c);
+            }
+            '`' | '(' | ')' => {}
+            c if c.is_whitespace() => {}
+            c => normalized.extend(c.to_lowercase()),
+        }
+        i += 1;
+    }
+    normalized
+}
+
+fn is_word_char(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,7 +534,7 @@ fn column_from(
     keywords: &BTreeMap<String, Node<'_>>,
     line: usize,
 ) -> Column {
-    let options = keywords
+    let mut options = keywords
         .iter()
         .filter(|(key, _)| {
             !matches!(
@@ -445,14 +544,31 @@ fn column_from(
         })
         .map(|(key, value)| (key.clone(), source_text(value)))
         .collect();
+    let type_name = normalize_integer_type(type_name, &mut options);
     Column {
         name: name.to_string(),
-        type_name: type_name.to_string(),
+        type_name,
         options,
         renamed_from: keywords.get("renamed_from").and_then(string_value),
         default_function: keywords.get("default").and_then(lambda_string),
         line,
     }
+}
+
+/// Writes integer columns the way Rails dumps them for MySQL, so that different spellings of
+/// the same column type compare equal: `t.integer limit: 4` is `t.integer`, and
+/// `t.integer limit: 5..8` and `t.bigint limit: 8` are `t.bigint`. `limit: 1..3` stays as is.
+fn normalize_integer_type(type_name: &str, options: &mut BTreeMap<String, String>) -> String {
+    let limit = options
+        .get("limit")
+        .and_then(|limit| limit.parse::<u64>().ok());
+    let normalized = match (type_name, limit) {
+        ("integer", Some(4)) => "integer",
+        ("integer" | "bigint", Some(5..=8)) => "bigint",
+        _ => return type_name.to_string(),
+    };
+    options.remove("limit");
+    normalized.to_string()
 }
 
 fn index_from(columns: Vec<String>, keywords: &BTreeMap<String, Node<'_>>, line: usize) -> Index {

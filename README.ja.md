@@ -61,7 +61,7 @@ error[remove-column]: removing column users.nickname
 | `remove-column` | error | デプロイ済みの `ignored_columns` にないカラムの削除(下を参照) |
 | `rename-column` | error | カラムの名前の変更(`renamed_from:`) |
 | `rename-table` | error | テーブルの名前の変更(`renamed_from:`) |
-| `narrow-column` | error | カラムの `limit` を縮める |
+| `narrow-column` | error | カラムの `limit` を縮める。整数のカラムの大きさを縮める(`bigint` から `integer` など) |
 | `drop-table` | warning | テーブルの削除 |
 | `change-column-type` | warning | カラムの型の変更 |
 | `add-not-null` | warning | 既存のカラムに `null: false` を付ける |

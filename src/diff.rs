@@ -253,9 +253,12 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
         }
     }
 
-    let (added, removed) = diff_keyed(&old.indexes, &new.indexes, Index::key, |a, b| {
-        a.columns == b.columns && a.unique == b.unique
-    });
+    let (added, removed) = diff_keyed(
+        &old.indexes,
+        &new.indexes,
+        |index| index.match_key(table),
+        |a, b| a.columns == b.columns && a.unique == b.unique,
+    );
     operations.extend(added.into_iter().map(|index| Operation::AddIndex {
         table: table.clone(),
         index,
@@ -269,8 +272,10 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
     let (added, removed) = diff_keyed(
         &old.foreign_keys,
         &new.foreign_keys,
-        ForeignKey::key,
-        |a, b| a.to_table == b.to_table && a.column == b.column && a.options == b.options,
+        ForeignKey::match_key,
+        |a, b| {
+            a.to_table == b.to_table && a.column_key() == b.column_key() && a.options == b.options
+        },
     );
     operations.extend(
         added
@@ -293,8 +298,8 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
     let (added, removed) = diff_keyed(
         &old.check_constraints,
         &new.check_constraints,
-        CheckConstraint::key,
-        |a, b| a.expression == b.expression && a.options == b.options,
+        CheckConstraint::match_key,
+        |a, b| a.normalized_expression() == b.normalized_expression() && a.options == b.options,
     );
     operations.extend(
         added
@@ -537,6 +542,130 @@ create_table "users" do |t|
 end
 "#;
         assert_eq!(summarize(&diff_sources("", new)), ["create_table users"]);
+    }
+
+    // ---- an export by Ridgepole writes the same schema differently ----
+    // The "exported" sides below are what Ridgepole 3.2.8 wrote back from MySQL 8.0.46.
+
+    #[test]
+    fn integer_limits_match_the_type_that_mysql_dumps() {
+        let old = r#"
+create_table "users" do |t|
+  t.integer "normal", limit: 4
+  t.integer "big5", limit: 5
+  t.integer "big8", limit: 8
+  t.bigint "bigint8", limit: 8
+  t.integer "tiny", limit: 1
+end
+"#;
+        let exported = r#"
+create_table "users" do |t|
+  t.integer "normal"
+  t.bigint "big5"
+  t.bigint "big8"
+  t.bigint "bigint8"
+  t.integer "tiny", limit: 1
+end
+"#;
+        assert!(diff_sources(old, exported).is_empty());
+    }
+
+    #[test]
+    fn check_constraints_ignore_how_mysql_rewrites_the_expression() {
+        let old = r#"
+create_table "users" do |t|
+  t.check_constraint "age >= 0 AND age < 200", name: "c1"
+  t.check_constraint "name IN ('a', 'b')", name: "c2"
+  t.check_constraint "char_length(name) > 0"
+end
+"#;
+        let exported = r#"
+create_table "users" do |t|
+  t.check_constraint "(`age` >= 0) and (`age` < 200)", name: "c1"
+  t.check_constraint "`name` in (_utf8mb4'a',_utf8mb4'b')", name: "c2"
+  t.check_constraint "char_length(`name`) > 0"
+end
+"#;
+        assert!(diff_sources(old, exported).is_empty());
+    }
+
+    #[test]
+    fn check_constraints_still_detect_real_changes() {
+        let old = r#"
+create_table "users" do |t|
+  t.check_constraint "age >= 0", name: "c1"
+  t.check_constraint "name IN ('a')", name: "c2"
+end
+"#;
+        let new = r#"
+create_table "users" do |t|
+  t.check_constraint "age >= 1", name: "c1"
+  t.check_constraint "name IN ('A')", name: "c2"
+end
+"#;
+        assert_eq!(
+            summarize(&diff_sources(old, new)),
+            [
+                "add_check_constraint users c1",
+                "add_check_constraint users c2",
+                "remove_check_constraint users c1",
+                "remove_check_constraint users c2",
+            ]
+        );
+    }
+
+    #[test]
+    fn references_match_the_index_and_foreign_key_that_an_export_writes() {
+        let old = r#"
+create_table "users" do |t|
+  t.references "team", foreign_key: true
+end
+"#;
+        let exported = r#"
+create_table "users" do |t|
+  t.bigint "team_id"
+  t.index ["team_id"], name: "index_users_on_team_id"
+end
+
+add_foreign_key "users", "teams"
+"#;
+        assert!(diff_sources(old, exported).is_empty());
+        assert!(diff_sources(exported, old).is_empty());
+    }
+
+    #[test]
+    fn foreign_keys_on_other_columns_are_not_confused_with_the_default_one() {
+        let old = r#"
+create_table "users" do |t|
+  t.bigint "team_id"
+end
+
+add_foreign_key "users", "teams"
+"#;
+        let new = r#"
+create_table "users" do |t|
+  t.bigint "team_id"
+end
+
+add_foreign_key "users", "teams", column: "owner_id"
+"#;
+        assert_eq!(
+            summarize(&diff_sources(old, new)),
+            [
+                "add_foreign_key users owner_id",
+                "remove_foreign_key users teams"
+            ]
+        );
+    }
+
+    #[test]
+    fn named_foreign_keys_still_detect_a_column_change() {
+        let old = "create_table \"users\" do |t|\nend\nadd_foreign_key \"users\", \"teams\", name: \"fk\"\n";
+        let new = "create_table \"users\" do |t|\nend\nadd_foreign_key \"users\", \"teams\", column: \"owner_id\", name: \"fk\"\n";
+        assert_eq!(
+            summarize(&diff_sources(old, new)),
+            ["add_foreign_key users fk", "remove_foreign_key users fk"]
+        );
     }
 
     #[test]

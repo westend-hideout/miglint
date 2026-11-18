@@ -61,7 +61,7 @@ error[remove-column]: removing column users.nickname
 | `remove-column` | error | Removing a column that isn't in a deployed `ignored_columns` (see below) |
 | `rename-column` | error | Renaming a column (`renamed_from:`) |
 | `rename-table` | error | Renaming a table (`renamed_from:`) |
-| `narrow-column` | error | Shrinking a column's `limit` |
+| `narrow-column` | error | Shrinking a column's `limit`, or an integer column's size (e.g. `bigint` to `integer`) |
 | `drop-table` | warning | Dropping a table |
 | `change-column-type` | warning | Changing a column's type |
 | `add-not-null` | warning | Adding `null: false` to an existing column |

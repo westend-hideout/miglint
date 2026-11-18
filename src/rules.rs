@@ -293,6 +293,20 @@ fn check_change_column(
 ) -> Option<Finding> {
     let column = format!("{table}.{}", after.name);
 
+    // `t.integer limit: 8` is read as `t.bigint`, so shrinking it to `t.integer` is a narrowing, not just a type change
+    if let (Some(old_bytes), Some(new_bytes)) = (integer_bytes(before), integer_bytes(after))
+        && new_bytes < old_bytes
+    {
+        return Some(finding(
+            "narrow-column",
+            Severity::Error,
+            format!("shrinking the integer column {column} from {old_bytes} to {new_bytes} bytes"),
+            "If existing data doesn't fit, the change fails or the data gets truncated.\n\
+             Before shrinking, make sure no rows exceed the new range."
+                .to_string(),
+        ));
+    }
+
     if before.type_name != after.type_name {
         return Some(finding(
             "change-column-type",
@@ -338,6 +352,15 @@ fn check_change_column(
 
 fn limit(column: &Column) -> Option<u64> {
     column.option("limit")?.parse().ok()
+}
+
+/// The size in bytes of an integer column: `limit:` for `t.integer` (4 if omitted), and 8 for `t.bigint`.
+fn integer_bytes(column: &Column) -> Option<u64> {
+    match column.type_name.as_str() {
+        "integer" => Some(limit(column).unwrap_or(4)),
+        "bigint" => Some(8),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -400,6 +423,22 @@ end"#,
                 &users(r#"t.string "name", limit: 50"#)
             ),
             [("narrow-column", Severity::Error)]
+        );
+        // `t.integer limit: 8` is a bigint, so shrinking it to an int is still a narrowing
+        for (before, after) in [
+            (r#"t.integer "n", limit: 8"#, r#"t.integer "n""#),
+            (r#"t.bigint "n""#, r#"t.integer "n", limit: 2"#),
+            (r#"t.integer "n""#, r#"t.integer "n", limit: 1"#),
+        ] {
+            assert_eq!(
+                check_sources(&users(before), &users(after)),
+                [("narrow-column", Severity::Error)],
+                "{before} -> {after}"
+            );
+        }
+        assert_eq!(
+            check_sources(&users(r#"t.integer "n""#), &users(r#"t.bigint "n""#)),
+            [("change-column-type", Severity::Warning)]
         );
         assert_eq!(
             check_sources(
