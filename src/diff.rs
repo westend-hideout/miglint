@@ -3,7 +3,7 @@
 //! Rules only look at these operations, so that adding new kinds of input (Schemafile, migrations, ...)
 //! does not require rewriting the rules.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::schema::{CheckConstraint, Column, ForeignKey, Index, Schema, Table, Unknown};
 
@@ -29,6 +29,13 @@ pub enum Operation {
     RenameTable {
         from: String,
         to: String,
+        line: usize,
+    },
+    /// `create_table` options (`id:`, `charset:`, ...) changed.
+    ChangeTableOptions {
+        table: String,
+        before: BTreeMap<String, String>,
+        after: BTreeMap<String, String>,
         line: usize,
     },
     AddColumn {
@@ -99,7 +106,9 @@ impl Operation {
     /// Unparsable statements have no target, so this is `None` (they can't be ignored).
     pub fn target(&self) -> Option<String> {
         match self {
-            Self::CreateTable { table, .. } | Self::DropTable { table, .. } => Some(table.clone()),
+            Self::CreateTable { table, .. }
+            | Self::DropTable { table, .. }
+            | Self::ChangeTableOptions { table, .. } => Some(table.clone()),
             Self::RenameTable { from, .. } => Some(from.clone()),
             Self::AddColumn { table, column } | Self::RemoveColumn { table, column, .. } => {
                 Some(format!("{table}.{}", column.name))
@@ -124,7 +133,9 @@ impl Operation {
     /// The location to point to when reporting.
     pub fn location(&self) -> (Side, usize) {
         match self {
-            Self::CreateTable { line, .. } | Self::RenameTable { line, .. } => (Side::New, *line),
+            Self::CreateTable { line, .. }
+            | Self::RenameTable { line, .. }
+            | Self::ChangeTableOptions { line, .. } => (Side::New, *line),
             Self::DropTable { line, .. } => (Side::Old, *line),
             Self::AddColumn { column, .. } | Self::RenameColumn { column, .. } => {
                 (Side::New, column.line)
@@ -208,6 +219,15 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
     let table = &new.name;
     let mut matched_old = BTreeSet::new();
 
+    if old.options != new.options {
+        operations.push(Operation::ChangeTableOptions {
+            table: table.clone(),
+            before: old.options.clone(),
+            after: new.options.clone(),
+            line: new.line,
+        });
+    }
+
     for new_column in &new.columns {
         let old_column = match old.column(&new_column.name) {
             Some(column) => Some(column),
@@ -226,7 +246,7 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
         match old_column {
             Some(old_column) => {
                 matched_old.insert(old_column.name.as_str());
-                if old_column.type_name != new_column.type_name
+                if old_column.sql_type != new_column.sql_type
                     || old_column.options != new_column.options
                 {
                     operations.push(Operation::ChangeColumn {
@@ -253,11 +273,13 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
         }
     }
 
+    // An unnamed index is matched by the name Rails gives it, which depends on the table name
     let (added, removed) = diff_keyed(
         &old.indexes,
         &new.indexes,
-        |index| index.match_key(table),
-        |a, b| a.columns == b.columns && a.unique == b.unique,
+        |index| index.match_key(&[&old.name, &new.name]),
+        |index| index.match_key(&[&old.name, &new.name]),
+        |a, b| a.columns == b.columns && a.unique == b.unique && a.options == b.options,
     );
     operations.extend(added.into_iter().map(|index| Operation::AddIndex {
         table: table.clone(),
@@ -273,8 +295,11 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
         &old.foreign_keys,
         &new.foreign_keys,
         ForeignKey::match_key,
+        ForeignKey::match_key,
         |a, b| {
-            a.to_table == b.to_table && a.column_key() == b.column_key() && a.options == b.options
+            a.to_table == b.to_table
+                && a.effective_columns() == b.effective_columns()
+                && a.options == b.options
         },
     );
     operations.extend(
@@ -299,7 +324,8 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
         &old.check_constraints,
         &new.check_constraints,
         CheckConstraint::match_key,
-        |a, b| a.normalized_expression() == b.normalized_expression() && a.options == b.options,
+        CheckConstraint::match_key,
+        |a, b| a.canonical_expression() == b.canonical_expression() && a.options == b.options,
     );
     operations.extend(
         added
@@ -326,48 +352,54 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
 fn diff_keyed<T: Clone>(
     old: &[T],
     new: &[T],
-    key: impl Fn(&T) -> String,
+    old_key: impl Fn(&T) -> String,
+    new_key: impl Fn(&T) -> String,
     same: impl Fn(&T, &T) -> bool,
 ) -> (Vec<T>, Vec<T>) {
-    let changed = |item: &T, others: &[T]| {
-        others
-            .iter()
-            .find(|other| key(other) == key(item))
-            .is_none_or(|other| !same(other, item))
-    };
     let added = new
         .iter()
-        .filter(|item| changed(item, old))
+        .filter(|item| {
+            old.iter()
+                .find(|other| old_key(other) == new_key(item))
+                .is_none_or(|other| !same(other, item))
+        })
         .cloned()
         .collect();
     let removed = old
         .iter()
-        .filter(|item| changed(item, new))
+        .filter(|item| {
+            new.iter()
+                .find(|other| new_key(other) == old_key(item))
+                .is_none_or(|other| !same(item, other))
+        })
         .cloned()
         .collect();
     (added, removed)
 }
 
+/// Unknown statements are compared as a multiset of their texts, so that a statement added a second time is reported.
 fn diff_unknowns(old: &Schema, new: &Schema, operations: &mut Vec<Operation>) {
-    let old_texts: BTreeSet<_> = old.unknowns.iter().map(|u| u.text.as_str()).collect();
-    let new_texts: BTreeSet<_> = new.unknowns.iter().map(|u| u.text.as_str()).collect();
-
-    for unknown in &new.unknowns {
-        if !old_texts.contains(unknown.text.as_str()) {
-            operations.push(Operation::UnknownChange {
-                unknown: unknown.clone(),
-                side: Side::New,
-            });
+    let count = |unknowns: &[Unknown]| {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for unknown in unknowns {
+            *counts.entry(unknown.text.clone()).or_default() += 1;
         }
-    }
-    for unknown in &old.unknowns {
-        if !new_texts.contains(unknown.text.as_str()) {
-            operations.push(Operation::UnknownChange {
-                unknown: unknown.clone(),
-                side: Side::Old,
-            });
+        counts
+    };
+    // Statements beyond the count on the other side are the added (or removed) ones
+    let mut changed = |unknowns: &[Unknown], mut other: BTreeMap<String, usize>, side: Side| {
+        for unknown in unknowns {
+            match other.get_mut(&unknown.text) {
+                Some(remaining) if *remaining > 0 => *remaining -= 1,
+                _ => operations.push(Operation::UnknownChange {
+                    unknown: unknown.clone(),
+                    side,
+                }),
+            }
         }
-    }
+    };
+    changed(&new.unknowns, count(&old.unknowns), Side::New);
+    changed(&old.unknowns, count(&new.unknowns), Side::Old);
 }
 
 #[cfg(test)]
@@ -387,6 +419,9 @@ mod tests {
                 Operation::CreateTable { table, .. } => format!("create_table {table}"),
                 Operation::DropTable { table, .. } => format!("drop_table {table}"),
                 Operation::RenameTable { from, to, .. } => format!("rename_table {from} -> {to}"),
+                Operation::ChangeTableOptions { table, .. } => {
+                    format!("change_table_options {table}")
+                }
                 Operation::AddColumn { table, column } => {
                     format!("add_column {table}.{}", column.name)
                 }

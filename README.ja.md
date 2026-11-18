@@ -38,7 +38,7 @@ miglint --old a.rb b.rb      # git を使わず、ファイル同士で比べる
 ```
 error[remove-column]: removing column users.nickname
   --> origin/main:db/Schemafile:2
-   = "nickname" is not in ignored_columns of User (app/models/user.rb:1).
+   = "nickname" is not in ignored_columns of User (app/models/user.rb:1) at the merge base (the deployed code).
    = Running app processes cache the column list at boot, so if the column disappears first, INSERTs and other queries fail.
    = Add "nickname" to ignored_columns and deploy it first, then remove the column.
    = target to ignore: users.nickname
@@ -61,15 +61,18 @@ error[remove-column]: removing column users.nickname
 | `remove-column` | error | デプロイ済みの `ignored_columns` にないカラムの削除(下を参照) |
 | `rename-column` | error | カラムの名前の変更(`renamed_from:`) |
 | `rename-table` | error | テーブルの名前の変更(`renamed_from:`) |
-| `narrow-column` | error | カラムの `limit` を縮める。整数のカラムの大きさを縮める(`bigint` から `integer` など) |
+| `narrow-column` | error | カラムを縮める。長さ(`limit:`、`size:`、`text` から `string`。`limit:` のない `string` は 255)、整数や浮動小数点数の大きさ(`bigint` から `integer` など)、decimal の精度や小数点以下の桁数、秒の小数部の桁数 |
+| `add-not-null-column` | error | 既存のテーブルに、既定値のない `null: false` のカラムを足す(動いているアプリの INSERT が失敗する)。Ridgepole が NOT NULL にする `t.timestamps` も含む |
 | `drop-table` | warning | テーブルの削除 |
 | `change-column-type` | warning | カラムの型の変更 |
+| `change-column` | warning | テーブルのコピーになるその他のカラムの変更(`unsigned`、`charset`、`collation`、`precision` を広げる、生成列の式など)。`default`、`comment`、`null: true`、並び順の変更は報告しない |
+| `change-table-options` | warning | `create_table` のオプション(`id:`、`primary_key:`、`charset:`、`collation:` など)の変更(`comment:` は報告しない) |
 | `add-not-null` | warning | 既存のカラムに `null: false` を付ける |
 | `add-index` | warning | インデックスの追加 |
 | `wide-index` | warning | 列が 4 つ以上の非ユニークのインデックスの追加(性能がよくなることは少ない) |
 | `add-auto-increment-column` | warning | 自動採番の列の追加(`auto_increment: true`) |
 | `add-stored-generated-column` | warning | STORED の生成列の追加(`t.virtual ..., stored: true`) |
-| `add-expression-default-column` | warning | 式の既定値の列の追加(`default: -> { "(now())" }`)。括弧のない `-> { "CURRENT_TIMESTAMP" }` は対象外 |
+| `add-expression-default-column` | warning | 式の既定値の列の追加(`default: -> { "(now())" }`)。括弧のない `-> { "CURRENT_TIMESTAMP(6)" }` は対象外 |
 | `add-foreign-key` | warning | 外部キーの追加(`t.references ..., foreign_key: true`、`t.foreign_key`、`add_foreign_key`) |
 | `add-check-constraint` | warning | CHECK 制約の追加(`t.check_constraint`、`add_check_constraint`) |
 | `unknown-change` | 判定できない | miglint が読めない文が増えた・消えた。人の目で確かめる |
@@ -132,7 +135,8 @@ jobs:
 
 ## 制限
 
-- 読むのはスキーマのファイルだけ。Rails のマイグレーションのファイル(`db/migrate`)はまだ扱わない
+- 読むのはスキーマのファイルだけ。Rails のマイグレーションのファイル(`db/migrate`)はまだ扱わない。Schemafile が `require` するファイルは読む
+- `varchar` を広げたときにテーブルのコピーになるかはバイト数で決まる。カラムに `charset:` がなければ utf8mb4 とみなす
 - 規則はまだ DB の版やテーブルの大きさを考えない。例えば `add-index` は常に警告になる
 - 本番の DB とスキーマのファイルのずれは対象外。`ridgepole --dry-run` などを使う
 
