@@ -3,7 +3,7 @@
 //! Rules only look at these operations, so that adding new kinds of input (Schemafile, migrations, ...)
 //! does not require rewriting the rules.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::schema::{CheckConstraint, Column, ForeignKey, Index, Schema, Table, Unknown};
 
@@ -29,6 +29,13 @@ pub enum Operation {
     RenameTable {
         from: String,
         to: String,
+        line: usize,
+    },
+    /// `create_table` options (`id:`, `charset:`, ...) changed.
+    ChangeTableOptions {
+        table: String,
+        before: BTreeMap<String, String>,
+        after: BTreeMap<String, String>,
         line: usize,
     },
     AddColumn {
@@ -99,7 +106,9 @@ impl Operation {
     /// Unparsable statements have no target, so this is `None` (they can't be ignored).
     pub fn target(&self) -> Option<String> {
         match self {
-            Self::CreateTable { table, .. } | Self::DropTable { table, .. } => Some(table.clone()),
+            Self::CreateTable { table, .. }
+            | Self::DropTable { table, .. }
+            | Self::ChangeTableOptions { table, .. } => Some(table.clone()),
             Self::RenameTable { from, .. } => Some(from.clone()),
             Self::AddColumn { table, column } | Self::RemoveColumn { table, column, .. } => {
                 Some(format!("{table}.{}", column.name))
@@ -124,7 +133,9 @@ impl Operation {
     /// The location to point to when reporting.
     pub fn location(&self) -> (Side, usize) {
         match self {
-            Self::CreateTable { line, .. } | Self::RenameTable { line, .. } => (Side::New, *line),
+            Self::CreateTable { line, .. }
+            | Self::RenameTable { line, .. }
+            | Self::ChangeTableOptions { line, .. } => (Side::New, *line),
             Self::DropTable { line, .. } => (Side::Old, *line),
             Self::AddColumn { column, .. } | Self::RenameColumn { column, .. } => {
                 (Side::New, column.line)
@@ -208,6 +219,15 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
     let table = &new.name;
     let mut matched_old = BTreeSet::new();
 
+    if old.options != new.options {
+        operations.push(Operation::ChangeTableOptions {
+            table: table.clone(),
+            before: old.options.clone(),
+            after: new.options.clone(),
+            line: new.line,
+        });
+    }
+
     for new_column in &new.columns {
         let old_column = match old.column(&new_column.name) {
             Some(column) => Some(column),
@@ -226,7 +246,7 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
         match old_column {
             Some(old_column) => {
                 matched_old.insert(old_column.name.as_str());
-                if old_column.type_name != new_column.type_name
+                if old_column.sql_type != new_column.sql_type
                     || old_column.options != new_column.options
                 {
                     operations.push(Operation::ChangeColumn {
@@ -253,9 +273,14 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
         }
     }
 
-    let (added, removed) = diff_keyed(&old.indexes, &new.indexes, Index::key, |a, b| {
-        a.columns == b.columns && a.unique == b.unique
-    });
+    // An unnamed index is matched by the name Rails gives it, which depends on the table name
+    let (added, removed) = diff_keyed(
+        &old.indexes,
+        &new.indexes,
+        |index| index.match_key(&[&old.name, &new.name]),
+        |index| index.match_key(&[&old.name, &new.name]),
+        |a, b| a.columns == b.columns && a.unique == b.unique && a.options == b.options,
+    );
     operations.extend(added.into_iter().map(|index| Operation::AddIndex {
         table: table.clone(),
         index,
@@ -269,8 +294,13 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
     let (added, removed) = diff_keyed(
         &old.foreign_keys,
         &new.foreign_keys,
-        ForeignKey::key,
-        |a, b| a.to_table == b.to_table && a.column == b.column && a.options == b.options,
+        ForeignKey::match_key,
+        ForeignKey::match_key,
+        |a, b| {
+            a.to_table == b.to_table
+                && a.effective_columns() == b.effective_columns()
+                && a.options == b.options
+        },
     );
     operations.extend(
         added
@@ -293,8 +323,9 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
     let (added, removed) = diff_keyed(
         &old.check_constraints,
         &new.check_constraints,
-        CheckConstraint::key,
-        |a, b| a.expression == b.expression && a.options == b.options,
+        CheckConstraint::match_key,
+        CheckConstraint::match_key,
+        |a, b| a.canonical_expression() == b.canonical_expression() && a.options == b.options,
     );
     operations.extend(
         added
@@ -321,48 +352,54 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
 fn diff_keyed<T: Clone>(
     old: &[T],
     new: &[T],
-    key: impl Fn(&T) -> String,
+    old_key: impl Fn(&T) -> String,
+    new_key: impl Fn(&T) -> String,
     same: impl Fn(&T, &T) -> bool,
 ) -> (Vec<T>, Vec<T>) {
-    let changed = |item: &T, others: &[T]| {
-        others
-            .iter()
-            .find(|other| key(other) == key(item))
-            .is_none_or(|other| !same(other, item))
-    };
     let added = new
         .iter()
-        .filter(|item| changed(item, old))
+        .filter(|item| {
+            old.iter()
+                .find(|other| old_key(other) == new_key(item))
+                .is_none_or(|other| !same(other, item))
+        })
         .cloned()
         .collect();
     let removed = old
         .iter()
-        .filter(|item| changed(item, new))
+        .filter(|item| {
+            new.iter()
+                .find(|other| new_key(other) == old_key(item))
+                .is_none_or(|other| !same(item, other))
+        })
         .cloned()
         .collect();
     (added, removed)
 }
 
+/// Unknown statements are compared as a multiset of their texts, so that a statement added a second time is reported.
 fn diff_unknowns(old: &Schema, new: &Schema, operations: &mut Vec<Operation>) {
-    let old_texts: BTreeSet<_> = old.unknowns.iter().map(|u| u.text.as_str()).collect();
-    let new_texts: BTreeSet<_> = new.unknowns.iter().map(|u| u.text.as_str()).collect();
-
-    for unknown in &new.unknowns {
-        if !old_texts.contains(unknown.text.as_str()) {
-            operations.push(Operation::UnknownChange {
-                unknown: unknown.clone(),
-                side: Side::New,
-            });
+    let count = |unknowns: &[Unknown]| {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for unknown in unknowns {
+            *counts.entry(unknown.text.clone()).or_default() += 1;
         }
-    }
-    for unknown in &old.unknowns {
-        if !new_texts.contains(unknown.text.as_str()) {
-            operations.push(Operation::UnknownChange {
-                unknown: unknown.clone(),
-                side: Side::Old,
-            });
+        counts
+    };
+    // Statements beyond the count on the other side are the added (or removed) ones
+    let mut changed = |unknowns: &[Unknown], mut other: BTreeMap<String, usize>, side: Side| {
+        for unknown in unknowns {
+            match other.get_mut(&unknown.text) {
+                Some(remaining) if *remaining > 0 => *remaining -= 1,
+                _ => operations.push(Operation::UnknownChange {
+                    unknown: unknown.clone(),
+                    side,
+                }),
+            }
         }
-    }
+    };
+    changed(&new.unknowns, count(&old.unknowns), Side::New);
+    changed(&old.unknowns, count(&new.unknowns), Side::Old);
 }
 
 #[cfg(test)]
@@ -382,6 +419,9 @@ mod tests {
                 Operation::CreateTable { table, .. } => format!("create_table {table}"),
                 Operation::DropTable { table, .. } => format!("drop_table {table}"),
                 Operation::RenameTable { from, to, .. } => format!("rename_table {from} -> {to}"),
+                Operation::ChangeTableOptions { table, .. } => {
+                    format!("change_table_options {table}")
+                }
                 Operation::AddColumn { table, column } => {
                     format!("add_column {table}.{}", column.name)
                 }
@@ -537,6 +577,130 @@ create_table "users" do |t|
 end
 "#;
         assert_eq!(summarize(&diff_sources("", new)), ["create_table users"]);
+    }
+
+    // ---- an export by Ridgepole writes the same schema differently ----
+    // The "exported" sides below are what Ridgepole 3.2.8 wrote back from MySQL 8.0.46.
+
+    #[test]
+    fn integer_limits_match_the_type_that_mysql_dumps() {
+        let old = r#"
+create_table "users" do |t|
+  t.integer "normal", limit: 4
+  t.integer "big5", limit: 5
+  t.integer "big8", limit: 8
+  t.bigint "bigint8", limit: 8
+  t.integer "tiny", limit: 1
+end
+"#;
+        let exported = r#"
+create_table "users" do |t|
+  t.integer "normal"
+  t.bigint "big5"
+  t.bigint "big8"
+  t.bigint "bigint8"
+  t.integer "tiny", limit: 1
+end
+"#;
+        assert!(diff_sources(old, exported).is_empty());
+    }
+
+    #[test]
+    fn check_constraints_ignore_how_mysql_rewrites_the_expression() {
+        let old = r#"
+create_table "users" do |t|
+  t.check_constraint "age >= 0 AND age < 200", name: "c1"
+  t.check_constraint "name IN ('a', 'b')", name: "c2"
+  t.check_constraint "char_length(name) > 0"
+end
+"#;
+        let exported = r#"
+create_table "users" do |t|
+  t.check_constraint "(`age` >= 0) and (`age` < 200)", name: "c1"
+  t.check_constraint "`name` in (_utf8mb4'a',_utf8mb4'b')", name: "c2"
+  t.check_constraint "char_length(`name`) > 0"
+end
+"#;
+        assert!(diff_sources(old, exported).is_empty());
+    }
+
+    #[test]
+    fn check_constraints_still_detect_real_changes() {
+        let old = r#"
+create_table "users" do |t|
+  t.check_constraint "age >= 0", name: "c1"
+  t.check_constraint "name IN ('a')", name: "c2"
+end
+"#;
+        let new = r#"
+create_table "users" do |t|
+  t.check_constraint "age >= 1", name: "c1"
+  t.check_constraint "name IN ('A')", name: "c2"
+end
+"#;
+        assert_eq!(
+            summarize(&diff_sources(old, new)),
+            [
+                "add_check_constraint users c1",
+                "add_check_constraint users c2",
+                "remove_check_constraint users c1",
+                "remove_check_constraint users c2",
+            ]
+        );
+    }
+
+    #[test]
+    fn references_match_the_index_and_foreign_key_that_an_export_writes() {
+        let old = r#"
+create_table "users" do |t|
+  t.references "team", foreign_key: true
+end
+"#;
+        let exported = r#"
+create_table "users" do |t|
+  t.bigint "team_id"
+  t.index ["team_id"], name: "index_users_on_team_id"
+end
+
+add_foreign_key "users", "teams"
+"#;
+        assert!(diff_sources(old, exported).is_empty());
+        assert!(diff_sources(exported, old).is_empty());
+    }
+
+    #[test]
+    fn foreign_keys_on_other_columns_are_not_confused_with_the_default_one() {
+        let old = r#"
+create_table "users" do |t|
+  t.bigint "team_id"
+end
+
+add_foreign_key "users", "teams"
+"#;
+        let new = r#"
+create_table "users" do |t|
+  t.bigint "team_id"
+end
+
+add_foreign_key "users", "teams", column: "owner_id"
+"#;
+        assert_eq!(
+            summarize(&diff_sources(old, new)),
+            [
+                "add_foreign_key users owner_id",
+                "remove_foreign_key users teams"
+            ]
+        );
+    }
+
+    #[test]
+    fn named_foreign_keys_still_detect_a_column_change() {
+        let old = "create_table \"users\" do |t|\nend\nadd_foreign_key \"users\", \"teams\", name: \"fk\"\n";
+        let new = "create_table \"users\" do |t|\nend\nadd_foreign_key \"users\", \"teams\", column: \"owner_id\", name: \"fk\"\n";
+        assert_eq!(
+            summarize(&diff_sources(old, new)),
+            ["add_foreign_key users fk", "remove_foreign_key users fk"]
+        );
     }
 
     #[test]

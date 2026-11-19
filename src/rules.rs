@@ -5,21 +5,30 @@
 //! - B. Depends on the database version -> not handled yet (to be added with a version setting)
 //! - C. Depends on data size -> warning, with a way to check
 //!
+//! Every change that `diff` finds must end up in a rule or be known to be safe: a change that
+//! miglint can't classify is reported rather than passed silently.
+//! Claims about MySQL behavior were verified on MySQL 8.0.46 with ALGORITHM=INSTANT / INPLACE, LOCK=NONE.
+//!
 //! Rule IDs are written by users to ignore results, so never change them once released.
+
+use std::collections::BTreeMap;
 
 use crate::diff::{Operation, Side};
 use crate::models::IgnoredStatus;
 use crate::schema::Column;
 
 /// All rule IDs. Used to catch typos in the config file.
-pub const RULES: [&str; 15] = [
+pub const RULES: [&str; 18] = [
     "remove-column",
     "rename-column",
     "rename-table",
     "narrow-column",
     "drop-table",
     "change-column-type",
+    "change-column",
+    "change-table-options",
     "add-not-null",
+    "add-not-null-column",
     "add-index",
     "wide-index",
     "add-auto-increment-column",
@@ -29,6 +38,13 @@ pub const RULES: [&str; 15] = [
     "add-check-constraint",
     "unknown-change",
 ];
+
+/// Column options whose change MySQL applies without blocking writes (INSTANT, or INPLACE with LOCK=NONE).
+/// `null` is handled by `add-not-null` (and dropping NOT NULL is INPLACE with LOCK=NONE).
+const ONLINE_COLUMN_OPTIONS: [&str; 5] = ["default", "comment", "null", "after", "first"];
+
+/// Table options whose change MySQL applies without blocking writes.
+const ONLINE_TABLE_OPTIONS: [&str; 1] = ["comment"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -69,6 +85,31 @@ pub fn check(
                 .chain(check_index_columns(operation))
         })
         .collect()
+}
+
+/// The schema file doesn't exist at the merge base, so everything in it looks new and nothing is checked.
+/// Reported as undecidable so that it is never silent (for example when the file was moved or renamed).
+pub fn missing_base_schema(base: &str, path: &str, found_instead: Option<&str>) -> Finding {
+    let hint = match found_instead {
+        Some(other) => format!(
+            "{other} exists at {base}. If the schema file was moved or renamed, compare against it with: \
+             git show {base}:{other} > old_schema && miglint --old old_schema {path}"
+        ),
+        None => "If the schema file was moved or renamed, compare against the old file with --old."
+            .to_string(),
+    };
+    Finding {
+        rule: "unknown-change",
+        severity: Severity::Unknown,
+        target: None,
+        title: format!("{path} doesn't exist at {base}, so nothing could be compared"),
+        help: format!(
+            "Every table in {path} is treated as newly created, so removed or changed tables can't be detected.\n{hint}"
+        ),
+        side: Side::New,
+        line: 1,
+        new_line: None,
+    }
 }
 
 /// Builds a finding with the operation's location and ignore target.
@@ -117,10 +158,16 @@ fn check_index_columns(operation: &Operation) -> Option<Finding> {
     ))
 }
 
+fn row_count_query(table: &str) -> String {
+    format!(
+        "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}';"
+    )
+}
+
 fn check_one(
     operation: &Operation,
     ignored_status: &impl Fn(&str, &str) -> IgnoredStatus,
-) -> Option<Finding> {
+) -> Vec<Finding> {
     let finding = |rule, severity, title: String, help: String| {
         new_finding(operation, rule, severity, title, help)
     };
@@ -130,21 +177,21 @@ fn check_one(
             let name = &column.name;
             let reason = "Running app processes cache the column list at boot, so if the column disappears first, INSERTs and other queries fail.";
             let help = match ignored_status(table, name) {
-                IgnoredStatus::Deployed => return None,
+                IgnoredStatus::Deployed => return Vec::new(),
                 IgnoredStatus::AddedInThisChange { model } => format!(
                     "\"{name}\" is added to ignored_columns of {model}, but that change is not deployed yet.\n\
                      {reason}\nDeploy the ignored_columns change on its own first, and remove the column in a separate change."
                 ),
                 IgnoredStatus::Missing { model } => format!(
-                    "\"{name}\" is not in ignored_columns of {model}.\n\
+                    "\"{name}\" is not in ignored_columns of {model} at the merge base (the deployed code).\n\
                      {reason}\nAdd \"{name}\" to ignored_columns and deploy it first, then remove the column."
                 ),
                 IgnoredStatus::Unreadable { model } => format!(
-                    "Could not read ignored_columns of {model}, so miglint can't verify that \"{name}\" is already deployed.\n\
+                    "Could not read {model} statically, so miglint can't verify that \"{name}\" is already in ignored_columns.\n\
                      {reason}\nMake sure \"{name}\" is in ignored_columns and that the change is deployed."
                 ),
                 IgnoredStatus::NoModel => format!(
-                    "No model using table {table} was found, so ignored_columns can't be checked.\n\
+                    "No model using table {table} was found in app/models, so ignored_columns can't be checked.\n\
                      {reason}\nAdd \"{name}\" to the model's ignored_columns and deploy it first, then remove the column.\n\
                      If the table name can't be inferred from the model's class name, add self.table_name to the model so miglint can find it."
                 ),
@@ -152,41 +199,90 @@ fn check_one(
                     "{reason}\nAdd \"{name}\" to the model's ignored_columns and deploy it first, then remove the column."
                 ),
             };
-            Some(finding("remove-column", Severity::Error, format!("removing column {table}.{name}"), help))
+            vec![finding("remove-column", Severity::Error, format!("removing column {table}.{name}"), help)]
         }
-        Operation::RenameColumn { table, from, column } => Some(finding(
+        Operation::RenameColumn { table, from, column } => vec![finding(
             "rename-column",
             Severity::Error,
             format!("renaming column {table}.{from} to {}", column.name),
             "Running app processes keep using the old name, so queries fail during the switchover.\n\
              Do it in steps: add the new column, copy the data, switch the app over, then remove the old column."
                 .to_string(),
-        )),
-        Operation::RenameTable { from, to, .. } => Some(finding(
+        )],
+        Operation::RenameTable { from, to, .. } => vec![finding(
             "rename-table",
             Severity::Error,
             format!("renaming table {from} to {to}"),
             "Running app processes keep using the old table name, so queries fail during the switchover.\n\
              Do it in steps, e.g. create a new table and copy the data, or put a view in between."
                 .to_string(),
-        )),
-        Operation::DropTable { table, .. } => Some(finding(
+        )],
+        Operation::DropTable { table, .. } => vec![finding(
             "drop-table",
             Severity::Warning,
             format!("dropping table {table}"),
             "Make sure the deployed app code no longer references this table (or its model).".to_string(),
-        )),
+        )],
+        Operation::ChangeTableOptions {
+            table,
+            before,
+            after,
+            ..
+        } => {
+            // Without charset, collation or options, the server default applies, whose value is unknown.
+            // Ridgepole's export always writes them, so they are compared only when both sides have them
+            let unknown_defaults: Vec<&str> = ["charset", "collation", "options"]
+                .into_iter()
+                .filter(|key| !before.contains_key(*key) || !after.contains_key(*key))
+                .collect();
+            let skip: Vec<&str> = ONLINE_TABLE_OPTIONS.iter().copied().chain(unknown_defaults).collect();
+            let changed = changed_keys(before, after, &skip);
+            if changed.is_empty() {
+                return Vec::new();
+            }
+            vec![finding(
+                "change-table-options",
+                Severity::Warning,
+                format!("changing table options of {table} ({})", describe_changes(&changed, before, after)),
+                format!(
+                    "Changing the primary key (id:, primary_key:), charset, collation or ENGINE options rebuilds or copies the table, \
+                     which can block writes while it runs. (Ridgepole applies these only with --allow-pk-change or \
+                     --mysql-change-table-options.) Check the approximate row count:\n{}",
+                    row_count_query(table)
+                ),
+            )]
+        }
         Operation::ChangeColumn { table, before, after } => check_change_column(table, before, after, finding),
-        Operation::AddIndex { table, index } => Some(finding(
-            "add-index",
-            Severity::Warning,
-            format!("adding an index on {table} ({})", index.columns.join(", ")),
-            format!(
-                "On a large table, building the index takes time and can cause replica lag. Check the approximate row count:\n\
-                 SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}';"
-            ),
-        )),
-        Operation::UnknownChange { unknown, side } => Some(finding(
+        Operation::AddIndex { table, index } => {
+            let mut help = String::new();
+            if matches!(index.option("type"), Some("fulltext" | "spatial")) {
+                help.push_str(
+                    "MySQL can't build a FULLTEXT or SPATIAL index with LOCK=NONE, so writes are blocked while it is built.\n",
+                );
+            }
+            if index.unique {
+                help.push_str(&format!(
+                    "Building a unique index fails if existing rows have duplicates. Check first: \
+                     SELECT {cols}, COUNT(*) FROM {table} GROUP BY {cols} HAVING COUNT(*) > 1;\n",
+                    cols = index.columns.join(", ")
+                ));
+            }
+            help.push_str(&format!(
+                "On a large table, building the index takes time and can cause replica lag. Check the approximate row count:\n{}",
+                row_count_query(table)
+            ));
+            vec![finding(
+                "add-index",
+                Severity::Warning,
+                format!(
+                    "adding {} on {table} ({})",
+                    if index.unique { "a unique index" } else { "an index" },
+                    index.columns.join(", ")
+                ),
+                help,
+            )]
+        }
+        Operation::UnknownChange { unknown, side } => vec![finding(
             "unknown-change",
             Severity::Unknown,
             match side {
@@ -194,8 +290,8 @@ fn check_one(
                 Side::Old => "removed a statement miglint can't parse".to_string(),
             },
             format!("miglint can't judge this statement, so check it by eye: {}", unknown.text),
-        )),
-        Operation::AddForeignKey { table, foreign_key } => Some(finding(
+        )],
+        Operation::AddForeignKey { table, foreign_key } => vec![finding(
             "add-foreign-key",
             Severity::Warning,
             format!(
@@ -204,59 +300,60 @@ fn check_one(
             ),
             format!(
                 "With foreign_key_checks enabled (the default), MySQL can only add a foreign key with the COPY algorithm, \
-                 which copies the table and blocks writes while it runs. Check the approximate row count:\n\
-                 SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}';"
+                 which copies the table and blocks writes while it runs. Check the approximate row count:\n{}",
+                row_count_query(table)
             ),
-        )),
-        Operation::AddCheckConstraint { table, check } => Some(finding(
+        )],
+        Operation::AddCheckConstraint { table, check } => vec![finding(
             "add-check-constraint",
             Severity::Warning,
             format!("adding a check constraint to {table}: {}", check.expression),
             format!(
-                "MySQL 8.0.16 and later checks existing rows when the constraint is added, and the change fails if any row violates it.\n\
+                "MySQL 8.0.16 and later adds a check constraint with the COPY algorithm and checks existing rows, \
+                 so writes are blocked while it runs, and the change fails if any row violates it.\n\
                  Make sure no rows violate it first: SELECT COUNT(*) FROM {table} WHERE NOT ({});",
                 check.expression
             ),
-        )),
+        )],
         Operation::AddColumn { table, column } => check_add_column(table, column, finding),
         // Removing foreign keys and check constraints doesn't validate existing rows, so it isn't reported
         Operation::CreateTable { .. }
         | Operation::RemoveIndex { .. }
         | Operation::RemoveForeignKey { .. }
-        | Operation::RemoveCheckConstraint { .. } => None,
+        | Operation::RemoveCheckConstraint { .. } => Vec::new(),
     }
 }
 
-/// Adding a column to an existing table. Only cases that block writes on MySQL are reported.
+/// Adding a column to an existing table.
 fn check_add_column(
     table: &str,
     column: &Column,
     finding: impl Fn(&'static str, Severity, String, String) -> Finding,
-) -> Option<Finding> {
+) -> Vec<Finding> {
     let name = format!("{table}.{}", column.name);
-    let row_count = format!(
-        "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}';"
-    );
+    let row_count = row_count_query(table);
+    let mut findings = Vec::new();
 
     if column.option("auto_increment") == Some("true") {
-        return Some(finding(
+        findings.push(finding(
             "add-auto-increment-column",
             Severity::Warning,
             format!("adding an auto-increment column {name}"),
             format!(
                 "MySQL doesn't permit concurrent writes while adding an auto-increment column \
                  (at least ALGORITHM=INPLACE, LOCK=SHARED is required), so writes are blocked until it finishes. \
-                 Check the approximate row count:\n{row_count}"
+                 MySQL also requires the column to be a key in the same statement: Ridgepole adds the column and its index \
+                 in separate statements, so the change fails with error 1075. Check the approximate row count:\n{row_count}"
             ),
         ));
     }
 
     // Rails dumps MySQL expression defaults in parentheses, like `-> { "(now())" }`.
-    // `CURRENT_TIMESTAMP` and the like without parentheses aren't expression defaults and can be added with INSTANT (verified on MySQL 8.0.46)
+    // `CURRENT_TIMESTAMP` and the like without parentheses aren't expression defaults and can be added with INSTANT
     if let Some(expression) = &column.default_function
         && expression.trim_start().starts_with('(')
     {
-        return Some(finding(
+        findings.push(finding(
             "add-expression-default-column",
             Severity::Warning,
             format!("adding a column with an expression default {name}"),
@@ -270,8 +367,9 @@ fn check_add_column(
         ));
     }
 
-    if column.type_name == "virtual" && column.option("stored") == Some("true") {
-        return Some(finding(
+    let generated = column.type_name == "virtual";
+    if generated && column.option("stored") == Some("true") {
+        findings.push(finding(
             "add-stored-generated-column",
             Severity::Warning,
             format!("adding a stored generated column {name}"),
@@ -282,7 +380,26 @@ fn check_add_column(
         ));
     }
 
-    None
+    let has_default = column.options.contains_key("default") || column.default_function.is_some();
+    if !column.nullable()
+        && !has_default
+        && !generated
+        && column.option("auto_increment") != Some("true")
+    {
+        findings.push(finding(
+            "add-not-null-column",
+            Severity::Error,
+            format!("adding a NOT NULL column without a default {name}"),
+            format!(
+                "MySQL adds the column at once, but app processes that are still running don't know about it, \
+                 so their INSERTs into {table} fail with \"Field '{col}' doesn't have a default value\" until they restart.\n\
+                 Add the column with a default (or as nullable), deploy the code that writes it, then add NOT NULL if needed.",
+                col = column.name
+            ),
+        ));
+    }
+
+    findings
 }
 
 fn check_change_column(
@@ -290,38 +407,59 @@ fn check_change_column(
     before: &Column,
     after: &Column,
     finding: impl Fn(&'static str, Severity, String, String) -> Finding,
-) -> Option<Finding> {
+) -> Vec<Finding> {
     let column = format!("{table}.{}", after.name);
+    let mut findings = Vec::new();
+    let narrowing = narrowing(before, after);
+    let shrink_help = "If existing data doesn't fit, the change fails or the data gets truncated, \
+                       and MySQL copies the table while blocking writes.\n\
+                       Before shrinking, make sure no rows exceed the new size.";
 
-    if before.type_name != after.type_name {
-        return Some(finding(
+    if let Some(description) = &narrowing {
+        findings.push(finding(
+            "narrow-column",
+            Severity::Error,
+            format!("shrinking {column} ({description})"),
+            shrink_help.to_string(),
+        ));
+    } else if before.sql_type != after.sql_type && !widens_in_place(before, after) {
+        findings.push(finding(
             "change-column-type",
             Severity::Warning,
             format!(
                 "changing the type of {column} from {} to {}",
-                before.type_name, after.type_name
+                before.sql_type, after.sql_type
             ),
             "In MySQL, changing a column type copies the table and blocks writes while it runs.\n\
+             (Only widening a VARCHAR whose length stays on the same side of 255 bytes is done in place.)\n\
              Check the table size, and make sure no data gets truncated or fails to convert."
                 .to_string(),
         ));
     }
 
-    if let (Some(old_limit), Some(new_limit)) = (limit(before), limit(after))
-        && new_limit < old_limit
-    {
-        return Some(finding(
-            "narrow-column",
-            Severity::Error,
-            format!("shrinking the limit of {column} from {old_limit} to {new_limit}"),
-            "If existing data doesn't fit, the change fails or the data gets truncated.\n\
-             Before shrinking, make sure no rows exceed the new limit."
+    // Precision and scale are covered by narrow-column when they shrink
+    let mut skip = ONLINE_COLUMN_OPTIONS.to_vec();
+    if narrowing.is_some() {
+        skip.extend(["precision", "scale"]);
+    }
+    let changed = changed_keys(&before.options, &after.options, &skip);
+    if !changed.is_empty() {
+        findings.push(finding(
+            "change-column",
+            Severity::Warning,
+            format!(
+                "changing {column} ({})",
+                describe_changes(&changed, &before.options, &after.options)
+            ),
+            "MySQL copies the table for changes such as unsigned, charset, collation, precision, scale, \
+             or a generated column's expression, which blocks writes while it runs.\n\
+             Check the table size, and make sure no data fails to convert."
                 .to_string(),
         ));
     }
 
     if before.nullable() && !after.nullable() {
-        return Some(finding(
+        findings.push(finding(
             "add-not-null",
             Severity::Warning,
             format!("adding NOT NULL to {column}"),
@@ -333,11 +471,147 @@ fn check_change_column(
         ));
     }
 
+    findings
+}
+
+/// The keys whose values differ, except those in `skip`.
+fn changed_keys(
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+    skip: &[&str],
+) -> Vec<String> {
+    let mut keys: Vec<String> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|key| !skip.contains(&key.as_str()) && before.get(*key) != after.get(*key))
+        .cloned()
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn describe_changes(
+    keys: &[String],
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> String {
+    let value = |map: &BTreeMap<String, String>, key: &str| {
+        map.get(key)
+            .cloned()
+            .unwrap_or_else(|| "(none)".to_string())
+    };
+    keys.iter()
+        .map(|key| format!("{key}: {} -> {}", value(before, key), value(after, key)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Character,
+    Binary,
+    Integer,
+    Float,
+}
+
+/// The kind and size of a MySQL type: characters for VARCHAR, bytes for TEXT, BLOB and numbers.
+fn capacity(sql_type: &str) -> Option<(Family, u64)> {
+    let sized = |prefix: &str| {
+        sql_type
+            .strip_prefix(prefix)?
+            .strip_suffix(')')?
+            .parse::<u64>()
+            .ok()
+    };
+    if let Some(length) = sized("varchar(") {
+        return Some((Family::Character, length));
+    }
+    if let Some(length) = sized("varbinary(") {
+        return Some((Family::Binary, length));
+    }
+    Some(match sql_type {
+        "tinytext" => (Family::Character, 0xff),
+        "text" => (Family::Character, 0xffff),
+        "mediumtext" => (Family::Character, 0xff_ffff),
+        "longtext" => (Family::Character, 0xffff_ffff),
+        "tinyblob" => (Family::Binary, 0xff),
+        "blob" => (Family::Binary, 0xffff),
+        "mediumblob" => (Family::Binary, 0xff_ffff),
+        "longblob" => (Family::Binary, 0xffff_ffff),
+        "tinyint" | "tinyint(1)" => (Family::Integer, 1),
+        "smallint" => (Family::Integer, 2),
+        "mediumint" => (Family::Integer, 3),
+        "int" => (Family::Integer, 4),
+        "bigint" => (Family::Integer, 8),
+        "float" => (Family::Float, 4),
+        "double" => (Family::Float, 8),
+        _ => return None,
+    })
+}
+
+/// Describes how the column shrinks, if it does.
+fn narrowing(before: &Column, after: &Column) -> Option<String> {
+    if let (Some((old_family, old_size)), Some((new_family, new_size))) =
+        (capacity(&before.sql_type), capacity(&after.sql_type))
+        && old_family == new_family
+        && new_size < old_size
+    {
+        return Some(format!("{} -> {}", before.sql_type, after.sql_type));
+    }
+    let number = |column: &Column, key: &str| -> Option<u64> {
+        match column.option(key)? {
+            "nil" => Some(0),
+            value => value.parse().ok(),
+        }
+    };
+    if before.sql_type == "decimal" && after.sql_type == "decimal" {
+        let (old_p, new_p) = (number(before, "precision")?, number(after, "precision")?);
+        let (old_s, new_s) = (
+            number(before, "scale").unwrap_or(0),
+            number(after, "scale").unwrap_or(0),
+        );
+        if new_p < old_p
+            || new_s < old_s
+            || new_p.saturating_sub(new_s) < old_p.saturating_sub(old_s)
+        {
+            return Some(format!(
+                "decimal({old_p},{old_s}) -> decimal({new_p},{new_s})"
+            ));
+        }
+    }
+    if ["datetime", "time", "timestamp"].contains(&before.sql_type.as_str())
+        && before.sql_type == after.sql_type
+        && let (Some(old_p), Some(new_p)) =
+            (number(before, "precision"), number(after, "precision"))
+        && new_p < old_p
+    {
+        return Some(format!("fractional seconds precision {old_p} -> {new_p}"));
+    }
     None
 }
 
-fn limit(column: &Column) -> Option<u64> {
-    column.option("limit")?.parse().ok()
+/// Widening a VARCHAR is done in place (INPLACE, LOCK=NONE) only while its maximum byte length stays
+/// on the same side of 255 bytes, because the length prefix grows from 1 to 2 bytes there.
+/// The column's charset is used if given; otherwise utf8mb4 (4 bytes per character) is assumed.
+fn widens_in_place(before: &Column, after: &Column) -> bool {
+    let (Some((Family::Character, old)), Some((Family::Character, new))) =
+        (capacity(&before.sql_type), capacity(&after.sql_type))
+    else {
+        return false;
+    };
+    if !before.sql_type.starts_with("varchar(")
+        || !after.sql_type.starts_with("varchar(")
+        || new < old
+    {
+        return false;
+    }
+    let bytes_per_char = match after.option("charset") {
+        Some("latin1" | "ascii" | "binary") => 1,
+        Some("utf8mb3" | "utf8") => 3,
+        _ => 4,
+    };
+    (old * bytes_per_char <= 255) == (new * bytes_per_char <= 255)
 }
 
 #[cfg(test)]
@@ -401,19 +675,204 @@ end"#,
             ),
             [("narrow-column", Severity::Error)]
         );
+        // `t.integer limit: 8` is a bigint, so shrinking it to an int is still a narrowing
+        for (before, after) in [
+            (r#"t.integer "n", limit: 8"#, r#"t.integer "n""#),
+            (r#"t.bigint "n""#, r#"t.integer "n", limit: 2"#),
+            (r#"t.integer "n""#, r#"t.integer "n", limit: 1"#),
+        ] {
+            assert_eq!(
+                check_sources(&users(before), &users(after)),
+                [("narrow-column", Severity::Error)],
+                "{before} -> {after}"
+            );
+        }
+        assert_eq!(
+            check_sources(&users(r#"t.integer "n""#), &users(r#"t.bigint "n""#)),
+            [("change-column-type", Severity::Warning)]
+        );
+        // Widening a VARCHAR stays in place while it stays under 255 bytes (63 * 4 = 252 in utf8mb4)
+        assert_eq!(
+            check_sources(
+                &users(r#"t.string "name", limit: 50"#),
+                &users(r#"t.string "name", limit: 63"#)
+            ),
+            []
+        );
         assert_eq!(
             check_sources(
                 &users(r#"t.string "name", limit: 50"#),
                 &users(r#"t.string "name", limit: 191"#)
             ),
-            []
+            [("change-column-type", Severity::Warning)]
         );
+        // The default limit of a string is 255
+        assert_eq!(
+            check_sources(
+                &users(r#"t.string "name""#),
+                &users(r#"t.string "name", limit: 20"#)
+            ),
+            [("narrow-column", Severity::Error)]
+        );
+        for (before, after) in [
+            (r#"t.text "body", size: :long"#, r#"t.text "body""#),
+            (r#"t.text "body""#, r#"t.string "body""#),
+            (
+                r#"t.decimal "price", precision: 10, scale: 4"#,
+                r#"t.decimal "price", precision: 10, scale: 2"#,
+            ),
+            (
+                r#"t.datetime "at", precision: 6"#,
+                r#"t.datetime "at", precision: nil"#,
+            ),
+        ] {
+            assert_eq!(
+                check_sources(&users(before), &users(after)),
+                [("narrow-column", Severity::Error)],
+                "{before} -> {after}"
+            );
+        }
         assert_eq!(
             check_sources(
                 &users(r#"t.string "name""#),
                 &users(r#"t.string "name", null: false"#)
             ),
             [("add-not-null", Severity::Warning)]
+        );
+    }
+
+    #[test]
+    fn other_column_changes_are_reported() {
+        for (before, after) in [
+            (r#"t.integer "n""#, r#"t.integer "n", unsigned: true"#),
+            (r#"t.string "s""#, r#"t.string "s", charset: "latin1""#),
+            (
+                r#"t.decimal "d", precision: 10, scale: 2"#,
+                r#"t.decimal "d", precision: 12, scale: 2"#,
+            ),
+            (
+                r#"t.virtual "v", type: :integer, as: "a + 1""#,
+                r#"t.virtual "v", type: :integer, as: "a + 2""#,
+            ),
+            (
+                r#"t.virtual "v", type: :string, as: "a""#,
+                r#"t.virtual "v", type: :integer, as: "a""#,
+            ),
+        ] {
+            assert_eq!(
+                check_sources(&users(before), &users(after)),
+                [("change-column", Severity::Warning)],
+                "{before} -> {after}"
+            );
+        }
+        // Done without blocking writes (verified on MySQL 8.0.46)
+        for (before, after) in [
+            (
+                r#"t.integer "n", default: 0"#,
+                r#"t.integer "n", default: 1"#,
+            ),
+            (r#"t.string "s""#, r#"t.string "s", comment: "x""#),
+            (r#"t.integer "n", null: false"#, r#"t.integer "n""#),
+            // MySQL rewrites the expression of a generated column
+            (
+                r#"t.virtual "v", type: :integer, as: "a + 1""#,
+                r#"t.virtual "v", type: :integer, as: "(`a` + 1)""#,
+            ),
+        ] {
+            assert_eq!(
+                check_sources(&users(before), &users(after)),
+                [],
+                "{before} -> {after}"
+            );
+        }
+        // Each problem is reported, so ignoring one doesn't hide another
+        assert_eq!(
+            check_sources(
+                &users(r#"t.string "n""#),
+                &users(r#"t.text "n", null: false"#)
+            ),
+            [
+                ("change-column-type", Severity::Warning),
+                ("add-not-null", Severity::Warning)
+            ]
+        );
+    }
+
+    #[test]
+    fn table_option_changes_are_reported() {
+        let table = |options: &str| format!("create_table \"users\"{options} do |t|\nend\n");
+        assert_eq!(
+            check_sources(&table(", id: :integer"), &table(", id: :bigint")),
+            [("change-table-options", Severity::Warning)]
+        );
+        assert_eq!(
+            check_sources(
+                &table(r#", charset: "utf8mb3""#),
+                &table(r#", charset: "utf8mb4""#)
+            ),
+            [("change-table-options", Severity::Warning)]
+        );
+        assert_eq!(check_sources(&table(""), &table(", id: :bigint")), []);
+        // Ridgepole's export adds charset and collation to a Schemafile that omitted them
+        assert_eq!(
+            check_sources(
+                &table(""),
+                &table(r#", charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci""#)
+            ),
+            []
+        );
+        assert_eq!(check_sources(&table(""), &table(r#", comment: "x""#)), []);
+    }
+
+    #[test]
+    fn adding_a_not_null_column_without_a_default_is_an_error() {
+        let before = users(r#"t.string "name""#);
+        let with = |line: &str| users(&format!("t.string \"name\"\n{line}"));
+        assert_eq!(
+            check_sources(&before, &with(r#"t.string "code", null: false"#)),
+            [("add-not-null-column", Severity::Error)]
+        );
+        // Ridgepole's timestamps are NOT NULL by default
+        assert_eq!(
+            check_sources(&before, &with("t.timestamps")),
+            [
+                ("add-not-null-column", Severity::Error),
+                ("add-not-null-column", Severity::Error)
+            ]
+        );
+        assert_eq!(
+            check_sources(
+                &before,
+                &with(r#"t.string "code", null: false, default: """#)
+            ),
+            []
+        );
+        assert_eq!(check_sources(&before, &with("t.timestamps null: true")), []);
+        assert_eq!(
+            check_sources("", &with(r#"t.string "code", null: false"#)),
+            []
+        );
+    }
+
+    #[test]
+    fn index_option_changes_are_reported() {
+        let before = users("t.text \"body\"\nt.index [\"body\"], name: \"idx_body\", length: 10");
+        let after =
+            users("t.text \"body\"\nt.index [\"body\"], name: \"idx_body\", type: :fulltext");
+        let found = check(
+            &diff(&parse(&before).unwrap(), &parse(&after).unwrap()),
+            |_, _| IgnoredStatus::NotChecked,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].rule, "add-index");
+        assert!(found[0].help.contains("FULLTEXT"), "{}", found[0].help);
+        // An index added through `index:` on a column is also seen
+        assert_eq!(
+            check_sources(
+                &users(r#"t.string "email""#),
+                &users(r#"t.string "email", index: { name: "idx_email" }"#)
+            ),
+            [("add-index", Severity::Warning)]
         );
     }
 
@@ -506,7 +965,7 @@ t.check_constraint "age >= 0", name: "age_check""#,
         assert_eq!(
             check_sources(
                 &before,
-                &with(r#"t.datetime "synced_at", default: -> { "CURRENT_TIMESTAMP" }"#)
+                &with(r#"t.datetime "synced_at", default: -> { "CURRENT_TIMESTAMP(6)" }"#)
             ),
             []
         );

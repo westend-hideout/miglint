@@ -38,7 +38,7 @@ Example output:
 ```
 error[remove-column]: removing column users.nickname
   --> origin/main:db/Schemafile:2
-   = "nickname" is not in ignored_columns of User (app/models/user.rb:1).
+   = "nickname" is not in ignored_columns of User (app/models/user.rb:1) at the merge base (the deployed code).
    = Running app processes cache the column list at boot, so if the column disappears first, INSERTs and other queries fail.
    = Add "nickname" to ignored_columns and deploy it first, then remove the column.
    = target to ignore: users.nickname
@@ -61,15 +61,18 @@ error[remove-column]: removing column users.nickname
 | `remove-column` | error | Removing a column that isn't in a deployed `ignored_columns` (see below) |
 | `rename-column` | error | Renaming a column (`renamed_from:`) |
 | `rename-table` | error | Renaming a table (`renamed_from:`) |
-| `narrow-column` | error | Shrinking a column's `limit` |
+| `narrow-column` | error | Shrinking a column: its length (`limit:`, `size:`, `text` to `string`; a `string` without `limit:` is 255), an integer or float size (e.g. `bigint` to `integer`), decimal precision or scale, or fractional seconds |
+| `add-not-null-column` | error | Adding a `null: false` column without a default to an existing table (running app processes' INSERTs fail). Includes `t.timestamps`, which Ridgepole makes NOT NULL |
 | `drop-table` | warning | Dropping a table |
 | `change-column-type` | warning | Changing a column's type |
+| `change-column` | warning | Other column changes that copy the table, such as `unsigned`, `charset`, `collation`, widening `precision`, or a generated column's expression. Changing `default`, `comment`, `null: true`, or the position is not reported |
+| `change-table-options` | warning | Changing `create_table` options such as `id:`, `primary_key:`, `charset:`, `collation:` (`comment:` is not reported) |
 | `add-not-null` | warning | Adding `null: false` to an existing column |
 | `add-index` | warning | Adding an index |
 | `wide-index` | warning | Adding a non-unique index with more than three columns (rarely improves performance) |
 | `add-auto-increment-column` | warning | Adding an auto-increment column (`auto_increment: true`) |
 | `add-stored-generated-column` | warning | Adding a stored generated column (`t.virtual ..., stored: true`) |
-| `add-expression-default-column` | warning | Adding a column with an expression default (`default: -> { "(now())" }`). `-> { "CURRENT_TIMESTAMP" }` without parentheses is fine |
+| `add-expression-default-column` | warning | Adding a column with an expression default (`default: -> { "(now())" }`). `-> { "CURRENT_TIMESTAMP(6)" }` without parentheses is fine |
 | `add-foreign-key` | warning | Adding a foreign key (`t.references ..., foreign_key: true`, `t.foreign_key`, `add_foreign_key`) |
 | `add-check-constraint` | warning | Adding a check constraint (`t.check_constraint`, `add_check_constraint`) |
 | `unknown-change` | undecidable | A statement miglint can't parse was added or removed. Check it by eye |
@@ -132,7 +135,8 @@ jobs:
 
 ## Limitations
 
-- Only schema files are read. Rails migration files (`db/migrate`) are not supported yet
+- Only schema files are read. Rails migration files (`db/migrate`) are not supported yet. Files that a Schemafile `require`s are read too
+- Whether widening a `varchar` copies the table depends on its byte length; without a `charset:` on the column, utf8mb4 is assumed
 - Rules don't take the database version or table size into account yet. For example, `add-index` is always a warning
 - Drift between the production database and the schema file is out of scope. Use `ridgepole --dry-run` for that
 

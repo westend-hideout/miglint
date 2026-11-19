@@ -3,17 +3,26 @@
 //!
 //! The file is not executed as Ruby. It is parsed into a syntax tree with Prism, and only calls of known shapes are read.
 //! Unparsable statements are collected in `Schema::unknowns` instead of being silently dropped.
+//! A statement is also unparsable when a value miglint interprets (a name, a column, `unique:`, ...)
+//! isn't a literal, because guessing it could hide a change.
+//!
+//! Different spellings of the same definition are normalized, following ActiveRecord 8.1's MySQL adapter
+//! and Ridgepole 3.2's DSL, so that re-exporting a schema doesn't look like a change.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use regex::Regex;
 use ruby_prism::{CallNode, Node};
+use sha2::{Digest, Sha256};
 
-use crate::models::pluralize;
+use crate::inflector::{pluralize, singularize};
 use crate::ruby::{
     block_statements, hash_entries, lambda_string, line_of, method_name, source_text,
     split_arguments, string_list, string_value,
 };
+use crate::sql;
 
 /// The contents of one schema file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -28,6 +37,8 @@ pub struct Table {
     pub name: String,
     /// Ridgepole's `renamed_from:`.
     pub renamed_from: Option<String>,
+    /// `create_table` options such as `id:`, `primary_key:`, `charset:`, `collation:`, `options:`, `comment:`.
+    pub options: BTreeMap<String, String>,
     pub columns: Vec<Column>,
     pub indexes: Vec<Index>,
     pub foreign_keys: Vec<ForeignKey>,
@@ -39,14 +50,22 @@ impl Table {
     pub fn column(&self, name: &str) -> Option<&Column> {
         self.columns.iter().find(|c| c.name == name)
     }
+
+    pub fn option(&self, key: &str) -> Option<&str> {
+        self.options.get(key).map(String::as_str)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     pub name: String,
-    /// `string` for `t.string`.
+    /// The Rails type, such as `string` for `t.string`. Ridgepole aliases are resolved (`t.longtext` is `text`).
     pub type_name: String,
-    /// `"null" => "false"` for `null: false`. Values are kept as Ruby source text.
+    /// The MySQL type the column gets, such as `varchar(255)`, `int`, `bigint`, `mediumtext`.
+    /// `limit:` and `size:` are folded into it, because different spellings give the same type.
+    pub sql_type: String,
+    /// Other options such as `"null" => "false"`. String and symbol values are kept without quotes,
+    /// other values as Ruby source text. `null: true` and `default: nil` are dropped, as they are the defaults.
     pub options: BTreeMap<String, String>,
     /// Ridgepole's `renamed_from:`.
     pub renamed_from: Option<String>,
@@ -71,14 +90,68 @@ pub struct Index {
     pub columns: Vec<String>,
     pub name: Option<String>,
     pub unique: bool,
+    /// Other options such as `length:`, `order:`, `where:`, `using:`, `type:`.
+    pub options: BTreeMap<String, String>,
     pub line: usize,
 }
 
 impl Index {
-    /// The key used to match an index between the old and new schemas: the name if any, otherwise the columns.
+    /// The target used to ignore this index in the config file: the name if any, otherwise the columns.
     pub fn key(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.columns.join(","))
     }
+
+    /// The key used to match an index between the old and new schemas.
+    ///
+    /// A name equal to the one Rails generates for one of `tables` and the columns is treated like no name,
+    /// so that `t.references "team"` matches the named `t.index` that an export writes for it.
+    /// Both the old and new table names are given, because a renamed table may keep its index names.
+    pub fn match_key(&self, tables: &[&str]) -> String {
+        match &self.name {
+            Some(name)
+                if !tables
+                    .iter()
+                    .any(|table| *name == rails_index_name(table, &self.columns)) =>
+            {
+                format!("name:{name}")
+            }
+            _ => format!("columns:{}", self.columns.join(",")),
+        }
+    }
+
+    pub fn option(&self, key: &str) -> Option<&str> {
+        self.options.get(key).map(String::as_str)
+    }
+}
+
+/// The index name Rails generates (`generate_index_name` in ActiveRecord 8.1).
+fn rails_index_name(table: &str, columns: &[String]) -> String {
+    const MAX_INDEX_NAME_SIZE: usize = 62;
+    let name = format!("index_{table}_on_{}", columns.join("_and_"));
+    if name.len() <= MAX_INDEX_NAME_SIZE {
+        return name;
+    }
+    let hashed = format!("_{}", &sha256_hex(&name)[..10]);
+    let short = format!("idx_on_{}", columns.join("_"));
+    format!(
+        "{}{hashed}",
+        truncate_bytes(&short, MAX_INDEX_NAME_SIZE - hashed.len())
+    )
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn truncate_bytes(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// A foreign key, read from `t.references ..., foreign_key: true`, `t.foreign_key`, and `add_foreign_key`.
@@ -86,21 +159,45 @@ impl Index {
 pub struct ForeignKey {
     /// The referenced table.
     pub to_table: String,
-    /// The referencing column. `None` when `column:` is omitted from `add_foreign_key`, since Rails infers it from the referenced table.
-    pub column: Option<String>,
+    /// The referencing columns. `None` when `column:` is omitted, in which case Rails uses
+    /// the singular of the referenced table plus `_id` (see `effective_columns`).
+    pub columns: Option<Vec<String>>,
     pub name: Option<String>,
-    /// Other options such as `on_delete: :cascade`. Values are kept as Ruby source text.
+    /// Other options such as `on_delete: :cascade`.
     pub options: BTreeMap<String, String>,
     pub line: usize,
 }
 
+static DEFAULT_FOREIGN_KEY_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^fk_rails_[0-9a-f]{10}$").expect("valid regex"));
+static DEFAULT_CHECK_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^chk_rails_[0-9a-f]{10}$").expect("valid regex"));
+
 impl ForeignKey {
-    /// The key used to match a foreign key between schemas: the name, else the column, else the referenced table.
+    /// The target used to ignore this foreign key in the config file: the name, else the columns, else the referenced table.
     pub fn key(&self) -> String {
         self.name
             .clone()
-            .or_else(|| self.column.clone())
+            .or_else(|| self.columns.as_ref().map(|columns| columns.join(",")))
             .unwrap_or_else(|| self.to_table.clone())
+    }
+
+    /// The columns the foreign key is on. Without `column:`, Rails uses `foreign_key_column_for(to_table, "id")`.
+    pub fn effective_columns(&self) -> Vec<String> {
+        self.columns
+            .clone()
+            .unwrap_or_else(|| vec![format!("{}_id", singularize(&self.to_table))])
+    }
+
+    /// The key used to match a foreign key between the old and new schemas.
+    ///
+    /// A name Rails generates (`fk_rails_<hash>`) is treated like no name: Rails and Ridgepole omit it
+    /// when exporting, unless asked to keep it.
+    pub fn match_key(&self) -> String {
+        match &self.name {
+            Some(name) if !DEFAULT_FOREIGN_KEY_NAME.is_match(name) => format!("name:{name}"),
+            _ => format!("columns:{}", self.effective_columns().join(",")),
+        }
     }
 }
 
@@ -114,9 +211,23 @@ pub struct CheckConstraint {
 }
 
 impl CheckConstraint {
-    /// The key used to match a constraint between schemas: the name, else the expression.
+    /// The target used to ignore this constraint in the config file: the name, else the expression.
     pub fn key(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.expression.clone())
+    }
+
+    /// The key used to match a constraint between the old and new schemas: the name, else the expression.
+    /// A name Rails generates (`chk_rails_<hash>`) is treated like no name.
+    pub fn match_key(&self) -> String {
+        match &self.name {
+            Some(name) if !DEFAULT_CHECK_NAME.is_match(name) => format!("name:{name}"),
+            _ => format!("expression:{}", self.canonical_expression()),
+        }
+    }
+
+    /// The expression in a form that ignores how MySQL rewrites it (see `sql::canonical`).
+    pub fn canonical_expression(&self) -> String {
+        sql::canonical(&self.expression)
     }
 }
 
@@ -127,341 +238,686 @@ pub struct Unknown {
     pub line: usize,
 }
 
-/// Parses the contents of a schema file.
+/// Reads a file that a Schemafile `require`s. Takes the path relative to the Schemafile's directory
+/// (as Ridgepole resolves it) and returns its contents, or `None` if there is no such file.
+pub type Loader<'a> = dyn Fn(&str) -> Result<Option<String>> + 'a;
+
+/// Parses the contents of a schema file. `require` statements are kept as unknowns.
 pub fn parse(source: &str) -> Result<Schema> {
-    let result = ruby_prism::parse(source.as_bytes());
-    if let Some(error) = result.errors().next() {
-        bail!(
-            "line {}: not valid Ruby: {}",
-            error.location().start_line(),
-            String::from_utf8_lossy(error.message())
-        );
-    }
+    parse_with(source, &|_| Ok(None))
+}
 
-    let mut schema = Schema::default();
-    let root = result.node();
-    let Some(program) = root.as_program_node() else {
-        bail!("unexpected Ruby syntax tree");
+/// Parses the contents of a schema file, reading files it `require`s with `load`.
+pub fn parse_with(source: &str, load: &Loader<'_>) -> Result<Schema> {
+    let mut reader = Reader {
+        schema: Schema::default(),
+        load,
+        dir: String::new(),
+        line_override: None,
+        depth: 0,
     };
-    for statement in program.statements().body().iter() {
-        read_top_level(&statement, &mut schema);
-    }
-    Ok(schema)
+    reader.read_source(source)?;
+    Ok(reader.schema)
 }
 
-fn read_top_level(node: &Node<'_>, schema: &mut Schema) {
-    let read = node
-        .as_call_node()
-        .and_then(|call| match method_name(&call).as_str() {
-            "create_table" => read_create_table(&call, schema),
-            "add_index" => read_add_index(&call, schema),
-            "add_foreign_key" => read_add_foreign_key(&call, schema),
-            "add_check_constraint" => read_add_check_constraint(&call, schema),
-            // `ActiveRecord::Schema[7.1].define(version: ...) do ... end` in schema.rb
-            "define" => {
-                for statement in block_statements(&call)? {
-                    read_top_level(&statement, schema);
-                }
-                Some(())
-            }
-            _ => None,
-        });
-    if read.is_none() {
-        schema.unknowns.push(Unknown {
-            text: source_text(node),
-            line: line_of(node),
-        });
-    }
+struct Reader<'a> {
+    schema: Schema,
+    load: &'a Loader<'a>,
+    /// The directory of the file being read, relative to the Schemafile's directory (for `require_relative`).
+    dir: String,
+    /// Statements from a required file are reported at the `require` line of the main file.
+    line_override: Option<usize>,
+    depth: usize,
 }
 
-fn read_create_table(call: &CallNode<'_>, schema: &mut Schema) -> Option<()> {
-    let (positional, keywords) = split_arguments(call);
-    let name = string_value(positional.first()?)?;
-    let mut table = Table {
-        name: name.clone(),
-        renamed_from: keywords.get("renamed_from").and_then(string_value),
-        columns: Vec::new(),
-        indexes: Vec::new(),
-        foreign_keys: Vec::new(),
-        check_constraints: Vec::new(),
-        line: line_of(&call.as_node()),
-    };
+const MAX_REQUIRE_DEPTH: usize = 16;
 
-    for statement in block_statements(call).unwrap_or_default() {
-        if read_table_statement(&statement, &mut table).is_none() {
-            schema.unknowns.push(Unknown {
-                text: format!("{name}: {}", source_text(&statement)),
-                line: line_of(&statement),
-            });
-        }
-    }
-    schema.tables.insert(name, table);
-    Some(())
-}
-
-/// Reads one statement inside a `create_table` block (such as `t.string "name"`).
-fn read_table_statement(node: &Node<'_>, table: &mut Table) -> Option<()> {
-    let call = node.as_call_node()?;
-    call.receiver()?;
-    let method = method_name(&call);
-    let (positional, keywords) = split_arguments(&call);
-    let line = line_of(node);
-
-    match method.as_str() {
-        "index" => {
-            let columns = string_list(positional.first()?)?;
-            table.indexes.push(index_from(columns, &keywords, line));
-        }
-        "timestamps" => {
-            for name in ["created_at", "updated_at"] {
-                table
-                    .columns
-                    .push(column_from(name, "datetime", &keywords, line));
-            }
-        }
-        "references" | "belongs_to" => {
-            for argument in &positional {
-                let base = string_value(argument)?;
-                let id_type = keywords
-                    .get("type")
-                    .and_then(string_value)
-                    .unwrap_or_else(|| "bigint".to_string());
-                let id_column = format!("{base}_id");
-                table
-                    .columns
-                    .push(column_from(&id_column, &id_type, &keywords, line));
-                let mut index_columns = vec![id_column.clone()];
-                if keywords.get("polymorphic").map(source_text).as_deref() == Some("true") {
-                    let type_column = format!("{base}_type");
-                    table
-                        .columns
-                        .push(column_from(&type_column, "string", &keywords, line));
-                    index_columns.insert(0, type_column);
-                }
-                if keywords.get("index").map(source_text).as_deref() != Some("false") {
-                    table.indexes.push(Index {
-                        columns: index_columns,
-                        name: None,
-                        unique: false,
-                        line,
-                    });
-                }
-                if let Some(value) = keywords.get("foreign_key")
-                    && let Some(foreign_key) =
-                        references_foreign_key(&base, &id_column, value, line)?
-                {
-                    table.foreign_keys.push(foreign_key);
-                }
-            }
-        }
-        "foreign_key" => {
-            let to_table = string_value(positional.first()?)?;
-            table
-                .foreign_keys
-                .push(foreign_key_from(to_table, &keywords, line));
-        }
-        "check_constraint" => {
-            let expression = string_value(positional.first()?)?;
-            table
-                .check_constraints
-                .push(check_constraint_from(expression, &keywords, line));
-        }
-        "column" => {
-            let name = string_value(positional.first()?)?;
-            let type_name = string_value(positional.get(1)?)?;
-            push_column(
-                table,
-                column_from(&name, &type_name, &keywords, line),
-                &keywords,
+impl Reader<'_> {
+    fn read_source(&mut self, source: &str) -> Result<()> {
+        let result = ruby_prism::parse(source.as_bytes());
+        if let Some(error) = result.errors().next() {
+            bail!(
+                "line {}: not valid Ruby: {}",
+                error.location().start_line(),
+                String::from_utf8_lossy(error.message())
             );
         }
-        // Calls that aren't column types and aren't supported yet
-        "remove" | "remove_index" | "rename" | "change" => {
+        let root = result.node();
+        let Some(program) = root.as_program_node() else {
+            bail!("unexpected Ruby syntax tree");
+        };
+        for statement in program.statements().body().iter() {
+            self.read_top_level(&statement)?;
+        }
+        Ok(())
+    }
+
+    fn line(&self, node: &Node<'_>) -> usize {
+        self.line_override.unwrap_or_else(|| line_of(node))
+    }
+
+    fn unknown(&mut self, text: String, node: &Node<'_>) {
+        let line = self.line(node);
+        self.schema.unknowns.push(Unknown { text, line });
+    }
+
+    fn read_top_level(&mut self, node: &Node<'_>) -> Result<()> {
+        let Some(call) = node.as_call_node() else {
+            self.unknown(source_text(node), node);
+            return Ok(());
+        };
+        let read = match method_name(&call).as_str() {
+            "create_table" => self.read_create_table(&call),
+            "add_index" => self.read_add_index(&call),
+            "add_foreign_key" => self.read_add_foreign_key(&call),
+            "add_check_constraint" => self.read_add_check_constraint(&call),
+            "require" | "require_relative" => return self.read_require(&call, node),
+            // `ActiveRecord::Schema[7.1].define(version: ...) do ... end` in schema.rb
+            "define" => match block_statements(&call) {
+                Some(statements) => {
+                    for statement in statements {
+                        self.read_top_level(&statement)?;
+                    }
+                    Some(())
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        if read.is_none() {
+            self.unknown(source_text(node), node);
+        }
+        Ok(())
+    }
+
+    /// Ridgepole's `require` reads another Schemafile relative to the main one (`.rb` may be omitted).
+    /// A file that doesn't exist is a Ruby library for Ridgepole, so it is kept as an unknown.
+    fn read_require(&mut self, call: &CallNode<'_>, node: &Node<'_>) -> Result<()> {
+        let (positional, keywords) = split_arguments(call);
+        let path = match (positional.as_slice(), keywords.is_empty()) {
+            ([argument], true) => string_value(argument),
+            _ => None,
+        };
+        let Some(path) = path else {
+            self.unknown(source_text(node), node);
+            return Ok(());
+        };
+        let relative = if method_name(call) == "require_relative" {
+            join_path(&self.dir, &path)
+        } else {
+            path.clone()
+        };
+        if self.depth >= MAX_REQUIRE_DEPTH {
+            bail!("{path}: required files are nested too deeply (a require cycle?)");
+        }
+        let mut found = None;
+        for candidate in [relative.clone(), format!("{relative}.rb")] {
+            if let Some(source) = (self.load)(&candidate)? {
+                found = Some((candidate, source));
+                break;
+            }
+        }
+        let Some((file, source)) = found else {
+            self.unknown(source_text(node), node);
+            return Ok(());
+        };
+
+        let line = self.line(node);
+        let saved_dir = std::mem::replace(&mut self.dir, parent_dir(&file));
+        let saved_line = self.line_override.replace(line);
+        self.depth += 1;
+        let result = self
+            .read_source(&source)
+            .with_context(|| format!("cannot parse {file} (required at line {line})"));
+        self.depth -= 1;
+        self.dir = saved_dir;
+        self.line_override = saved_line;
+        result
+    }
+
+    fn read_create_table(&mut self, call: &CallNode<'_>) -> Option<()> {
+        let (positional, keywords) = split_arguments(call);
+        let name = string_value(positional.first()?)?;
+        // Ridgepole rejects a table defined twice, so the second one can't be read
+        if self.schema.tables.contains_key(&name) {
             return None;
         }
-        // Anything else is read as a column type call like `t.string "name"`
-        type_name => {
-            if positional.is_empty() {
-                return None;
+        // A block whose body isn't plain statements (e.g. with `rescue`) can't be read
+        let statements = match call.block() {
+            Some(_) => block_statements(call)?,
+            None => Vec::new(),
+        };
+        let mut table = Table {
+            name: name.clone(),
+            renamed_from: keyword_string(&keywords, "renamed_from")?,
+            options: table_options(&keywords),
+            columns: Vec::new(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+            line: self.line(&call.as_node()),
+        };
+
+        for statement in statements {
+            if self.read_table_statement(&statement, &mut table).is_none() {
+                self.unknown(format!("{name}: {}", source_text(&statement)), &statement);
             }
-            for argument in &positional {
-                let name = string_value(argument)?;
-                push_column(
-                    table,
-                    column_from(&name, type_name, &keywords, line),
-                    &keywords,
-                );
+        }
+        self.schema.tables.insert(name, table);
+        Some(())
+    }
+
+    /// Reads one statement inside a `create_table` block (such as `t.string "name"`).
+    /// Follows `Ridgepole::DSLParser::TableDefinition` in Ridgepole 3.2.
+    fn read_table_statement(&self, node: &Node<'_>, table: &mut Table) -> Option<()> {
+        let call = node.as_call_node()?;
+        call.receiver()?;
+        let method = method_name(&call);
+        let (positional, keywords) = split_arguments(&call);
+        let line = self.line(node);
+
+        match method.as_str() {
+            "index" => {
+                let columns = string_list(positional.first()?)?;
+                table.indexes.push(index_from(columns, &keywords, line)?);
             }
+            "timestamps" => {
+                if !positional.is_empty() {
+                    return None;
+                }
+                // Ridgepole (and Rails migrations) default timestamps to NOT NULL
+                let explicit_null = keywords.contains_key("null");
+                for name in ["created_at", "updated_at"] {
+                    let mut column = column_from(name, "datetime", &keywords, &["index"], line)?;
+                    if !explicit_null {
+                        column.options.insert("null".into(), "false".into());
+                    }
+                    push_column(table, column, keywords.get("index"), line)?;
+                }
+            }
+            "references" | "belongs_to" => read_references(&positional, &keywords, table, line)?,
+            "foreign_key" => {
+                if positional.len() != 1 {
+                    return None;
+                }
+                let to_table = string_value(&positional[0])?;
+                table
+                    .foreign_keys
+                    .push(foreign_key_from(to_table, &keywords, line)?);
+            }
+            "check_constraint" => {
+                if positional.len() != 1 {
+                    return None;
+                }
+                let expression = string_value(&positional[0])?;
+                table
+                    .check_constraints
+                    .push(check_constraint_from(expression, &keywords, line)?);
+            }
+            "column" => {
+                if positional.len() != 2 {
+                    return None;
+                }
+                let name = string_value(&positional[0])?;
+                let type_name = string_value(&positional[1])?;
+                let column = column_from(&name, &type_name, &keywords, &["index"], line)?;
+                push_column(table, column, keywords.get("index"), line)?;
+            }
+            // Calls that aren't column types and aren't supported yet
+            "remove"
+            | "remove_index"
+            | "rename"
+            | "change"
+            | "change_default"
+            | "remove_references"
+            | "remove_timestamps"
+            | "remove_foreign_key"
+            | "remove_check_constraint" => return None,
+            // Anything else is read as a column type call like `t.string "name"`
+            type_name => {
+                if positional.is_empty() {
+                    return None;
+                }
+                for argument in &positional {
+                    let name = string_value(argument)?;
+                    let column = column_from(&name, type_name, &keywords, &["index"], line)?;
+                    push_column(table, column, keywords.get("index"), line)?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn read_add_index(&mut self, call: &CallNode<'_>) -> Option<()> {
+        let (positional, keywords) = split_arguments(call);
+        if positional.len() != 2 {
+            return None;
+        }
+        let table_name = string_value(&positional[0])?;
+        let columns = string_list(&positional[1])?;
+        let index = index_from(columns, &keywords, self.line(&call.as_node()))?;
+        // Written before its table, so there is nothing to attach it to; treat it as unparsable
+        self.schema.tables.get_mut(&table_name)?.indexes.push(index);
+        Some(())
+    }
+
+    /// `add_foreign_key "users", "teams", column: "team_id"`.
+    fn read_add_foreign_key(&mut self, call: &CallNode<'_>) -> Option<()> {
+        let (positional, keywords) = split_arguments(call);
+        if positional.len() != 2 {
+            return None;
+        }
+        let table_name = string_value(&positional[0])?;
+        let to_table = string_value(&positional[1])?;
+        let foreign_key = foreign_key_from(to_table, &keywords, self.line(&call.as_node()))?;
+        // Written before its table, so there is nothing to attach it to; treat it as unparsable
+        self.schema
+            .tables
+            .get_mut(&table_name)?
+            .foreign_keys
+            .push(foreign_key);
+        Some(())
+    }
+
+    /// `add_check_constraint "users", "age >= 0", name: "age_check"`.
+    fn read_add_check_constraint(&mut self, call: &CallNode<'_>) -> Option<()> {
+        let (positional, keywords) = split_arguments(call);
+        if positional.len() != 2 {
+            return None;
+        }
+        let table_name = string_value(&positional[0])?;
+        let expression = string_value(&positional[1])?;
+        let check = check_constraint_from(expression, &keywords, self.line(&call.as_node()))?;
+        self.schema
+            .tables
+            .get_mut(&table_name)?
+            .check_constraints
+            .push(check);
+        Some(())
+    }
+}
+
+/// `t.references "user", polymorphic: true, index: { unique: true }, foreign_key: true`, as Ridgepole 3.2 reads it.
+fn read_references(
+    positional: &[Node<'_>],
+    keywords: &BTreeMap<String, Node<'_>>,
+    table: &mut Table,
+    line: usize,
+) -> Option<()> {
+    const HANDLED: [&str; 4] = ["polymorphic", "index", "type", "foreign_key"];
+    if positional.is_empty() {
+        return None;
+    }
+    let id_type = match keywords.get("type") {
+        Some(node) => string_value(node)?,
+        None => "bigint".to_string(),
+    };
+    // The `_type` column gets the polymorphic hash, plus `null:`, `first:` and `after:`
+    let polymorphic = match keywords.get("polymorphic") {
+        None => None,
+        Some(node) => match source_text(node).as_str() {
+            "false" | "nil" => None,
+            "true" => Some(BTreeMap::new()),
+            _ => Some(hash_entries(node)?),
+        },
+    };
+    // `index:` defaults to true for references
+    let index = match keywords.get("index") {
+        None => Some(BTreeMap::new()),
+        Some(node) => index_keywords(node)?,
+    };
+
+    for argument in positional {
+        let base = string_value(argument)?;
+        let id_column = format!("{base}_id");
+        table
+            .columns
+            .push(column_from(&id_column, &id_type, keywords, &HANDLED, line)?);
+        let mut index_columns = vec![id_column.clone()];
+        if let Some(polymorphic) = &polymorphic {
+            let type_column = format!("{base}_type");
+            let mut column = column_from(&type_column, "string", polymorphic, &[], line)?;
+            for key in ["null", "first", "after"] {
+                if let Some(value) = keywords.get(key) {
+                    column.options.insert(key.to_string(), option_value(value));
+                }
+            }
+            normalize_null_and_default(&mut column.options);
+            table.columns.push(column);
+            index_columns.insert(0, type_column);
+        }
+        if let Some(index) = &index {
+            table.indexes.push(index_from(index_columns, index, line)?);
+        }
+        if let Some(value) = keywords.get("foreign_key") {
+            let fk_keywords = match source_text(value).as_str() {
+                "false" | "nil" => continue,
+                "true" => BTreeMap::new(),
+                _ => hash_entries(value)?,
+            };
+            let to_table = match fk_keywords.get("to_table") {
+                Some(node) => string_value(node)?,
+                None => pluralize(&base),
+            };
+            let mut foreign_key = foreign_key_from(to_table, &fk_keywords, line)?;
+            foreign_key.options.remove("to_table");
+            // Ridgepole sets `column:` only when the name isn't singular; otherwise Rails infers it from to_table
+            if singularize(&base) != base {
+                foreign_key.columns = Some(vec![id_column.clone()]);
+            }
+            table.foreign_keys.push(foreign_key);
         }
     }
     Some(())
 }
 
-/// Adds a column, and an index too if `index: true` is given.
-fn push_column(table: &mut Table, column: Column, keywords: &BTreeMap<String, Node<'_>>) {
-    let line = column.line;
-    match keywords.get("index").map(source_text).as_deref() {
-        Some("true") => table.indexes.push(Index {
-            columns: vec![column.name.clone()],
-            name: None,
-            unique: false,
-            line,
-        }),
-        Some(text) if text.contains("unique: true") => {
-            table.indexes.push(Index {
-                columns: vec![column.name.clone()],
-                name: None,
-                unique: true,
-                line,
-            });
-        }
-        _ => {}
+/// Adds a column, and an index on it if `index:` is true or a hash (as Ridgepole's `column` does).
+fn push_column(
+    table: &mut Table,
+    column: Column,
+    index: Option<&Node<'_>>,
+    line: usize,
+) -> Option<()> {
+    if let Some(node) = index
+        && let Some(keywords) = index_keywords(node)?
+    {
+        table
+            .indexes
+            .push(index_from(vec![column.name.clone()], &keywords, line)?);
     }
     table.columns.push(column);
-}
-
-fn read_add_index(call: &CallNode<'_>, schema: &mut Schema) -> Option<()> {
-    let (positional, keywords) = split_arguments(call);
-    let table_name = string_value(positional.first()?)?;
-    let columns = string_list(positional.get(1)?)?;
-    let index = index_from(columns, &keywords, line_of(&call.as_node()));
-    // Written before its table, so there is nothing to attach it to; treat it as unparsable
-    schema.tables.get_mut(&table_name)?.indexes.push(index);
     Some(())
 }
 
-/// `add_foreign_key "users", "teams", column: "team_id"`.
-fn read_add_foreign_key(call: &CallNode<'_>, schema: &mut Schema) -> Option<()> {
-    let (positional, keywords) = split_arguments(call);
-    let table_name = string_value(positional.first()?)?;
-    let to_table = string_value(positional.get(1)?)?;
-    let foreign_key = foreign_key_from(to_table, &keywords, line_of(&call.as_node()));
-    // Written before its table, so there is nothing to attach it to; treat it as unparsable
-    schema
-        .tables
-        .get_mut(&table_name)?
-        .foreign_keys
-        .push(foreign_key);
-    Some(())
+/// The value of `index:`: `Some(None)` for no index, `Some(Some(options))` for an index, `None` if unreadable.
+fn index_keywords<'pr>(node: &Node<'pr>) -> Option<Option<BTreeMap<String, Node<'pr>>>> {
+    match source_text(node).as_str() {
+        "true" => Some(Some(BTreeMap::new())),
+        "false" | "nil" => Some(None),
+        _ => hash_entries(node).map(Some),
+    }
 }
 
-/// `add_check_constraint "users", "age >= 0", name: "age_check"`.
-fn read_add_check_constraint(call: &CallNode<'_>, schema: &mut Schema) -> Option<()> {
-    let (positional, keywords) = split_arguments(call);
-    let table_name = string_value(positional.first()?)?;
-    let expression = string_value(positional.get(1)?)?;
-    let check = check_constraint_from(expression, &keywords, line_of(&call.as_node()));
-    schema
-        .tables
-        .get_mut(&table_name)?
-        .check_constraints
-        .push(check);
-    Some(())
-}
-
-/// Reads the `foreign_key:` value of `t.references`.
-///
-/// `true` references the plural of the name, `{ to_table: ... }` references that table, and `false` means no foreign key (`Ok(None)`).
-/// Returns `None` for unreadable values, so the whole statement is treated as unparsable.
-fn references_foreign_key(
-    base: &str,
-    column: &str,
-    value: &Node<'_>,
+fn index_from(
+    columns: Vec<String>,
+    keywords: &BTreeMap<String, Node<'_>>,
     line: usize,
-) -> Option<Option<ForeignKey>> {
-    let mut foreign_key = ForeignKey {
-        to_table: pluralize(base),
-        column: Some(column.to_string()),
-        name: None,
-        options: BTreeMap::new(),
-        line,
+) -> Option<Index> {
+    let unique = match keywords.get("unique").map(source_text).as_deref() {
+        None | Some("false") | Some("nil") => false,
+        Some("true") => true,
+        Some(_) => return None,
     };
-    match source_text(value).as_str() {
-        "true" => return Some(Some(foreign_key)),
-        "false" => return Some(None),
-        _ => {}
-    }
-    for (key, value) in hash_entries(value)? {
-        match key.as_str() {
-            "to_table" => foreign_key.to_table = string_value(&value)?,
-            "name" => foreign_key.name = Some(string_value(&value)?),
-            _ => {
-                foreign_key.options.insert(key, source_text(&value));
-            }
-        }
-    }
-    Some(Some(foreign_key))
+    Some(Index {
+        columns,
+        name: keyword_string(keywords, "name")?,
+        unique,
+        options: other_options(keywords, &["name", "unique"]),
+        line,
+    })
 }
 
 fn foreign_key_from(
     to_table: String,
     keywords: &BTreeMap<String, Node<'_>>,
     line: usize,
-) -> ForeignKey {
-    ForeignKey {
+) -> Option<ForeignKey> {
+    let columns = match keywords.get("column") {
+        None => None,
+        Some(node) => Some(string_list(node)?),
+    };
+    Some(ForeignKey {
         to_table,
-        column: keywords.get("column").and_then(string_value),
-        name: keywords.get("name").and_then(string_value),
+        columns,
+        name: keyword_string(keywords, "name")?,
         options: other_options(keywords, &["column", "name"]),
         line,
-    }
+    })
 }
 
 fn check_constraint_from(
     expression: String,
     keywords: &BTreeMap<String, Node<'_>>,
     line: usize,
-) -> CheckConstraint {
-    CheckConstraint {
+) -> Option<CheckConstraint> {
+    Some(CheckConstraint {
         expression,
-        name: keywords.get("name").and_then(string_value),
+        name: keyword_string(keywords, "name")?,
         options: other_options(keywords, &["name"]),
         line,
+    })
+}
+
+/// A keyword argument that must be a string or symbol literal: `Some(None)` if absent, `None` if unreadable.
+fn keyword_string(keywords: &BTreeMap<String, Node<'_>>, key: &str) -> Option<Option<String>> {
+    match keywords.get(key) {
+        None => Some(None),
+        Some(node) => string_value(node).map(Some),
     }
 }
 
-/// Collects keyword arguments other than `skip` as source text.
+/// Collects keyword arguments other than `skip`, with normalized values.
 fn other_options(keywords: &BTreeMap<String, Node<'_>>, skip: &[&str]) -> BTreeMap<String, String> {
     keywords
         .iter()
         .filter(|(key, _)| !skip.contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), source_text(value)))
+        .map(|(key, value)| (key.clone(), option_value(value)))
         .collect()
 }
 
+/// A string or symbol without quotes, an integer without `_`, and anything else as Ruby source text.
+fn option_value(node: &Node<'_>) -> String {
+    if let Some(value) = string_value(node) {
+        return value;
+    }
+    if node.as_integer_node().is_some() {
+        return source_text(node).replace('_', "");
+    }
+    source_text(node)
+}
+
+fn table_options(keywords: &BTreeMap<String, Node<'_>>) -> BTreeMap<String, String> {
+    let mut options = other_options(keywords, &["force", "renamed_from", "if_not_exists"]);
+    // bigint is the default primary key type
+    if options.get("id").map(String::as_str) == Some("bigint") {
+        options.remove("id");
+    }
+    options
+}
+
+/// `(alias, type, default options)`.
+type AliasType = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+/// Ridgepole's MySQL type aliases.
+const ALIAS_TYPES: &[AliasType] = &[
+    ("tinyblob", "blob", &[("limit", "255")]),
+    ("mediumblob", "binary", &[("limit", "16777215")]),
+    ("longblob", "binary", &[("limit", "4294967295")]),
+    ("tinytext", "text", &[("limit", "255")]),
+    ("mediumtext", "text", &[("limit", "16777215")]),
+    ("longtext", "text", &[("limit", "4294967295")]),
+    ("unsigned_integer", "integer", &[("unsigned", "true")]),
+    ("unsigned_bigint", "bigint", &[("unsigned", "true")]),
+    (
+        "unsigned_float",
+        "float",
+        &[("limit", "24"), ("unsigned", "true")],
+    ),
+    (
+        "unsigned_decimal",
+        "decimal",
+        &[("precision", "10"), ("unsigned", "true")],
+    ),
+];
+
+/// Builds a column from its keyword arguments, except those in `skip`.
+/// `None` if a value it interprets can't be read.
 fn column_from(
     name: &str,
     type_name: &str,
     keywords: &BTreeMap<String, Node<'_>>,
+    skip: &[&str],
     line: usize,
-) -> Column {
-    let options = keywords
-        .iter()
-        .filter(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "renamed_from" | "index" | "type" | "polymorphic" | "foreign_key"
-            )
-        })
-        .map(|(key, value)| (key.clone(), source_text(value)))
-        .collect();
-    Column {
+) -> Option<Column> {
+    let renamed_from = keyword_string(keywords, "renamed_from")?;
+    let default_function = match keywords.get("default") {
+        Some(node) if node.as_lambda_node().is_some() => Some(lambda_string(node)?),
+        _ => None,
+    };
+
+    let mut skipped = skip.to_vec();
+    skipped.push("renamed_from");
+    let mut options = other_options(keywords, &skipped);
+    let mut type_name = type_name.to_string();
+    if let Some((_, base, defaults)) = ALIAS_TYPES.iter().find(|(alias, _, _)| *alias == type_name)
+    {
+        type_name = (*base).to_string();
+        for (key, value) in *defaults {
+            options
+                .entry((*key).to_string())
+                .or_insert_with(|| (*value).to_string());
+        }
+    }
+    // Ridgepole's `t.blob` defaults to limit 65535 and becomes :binary above 255 bytes
+    if type_name == "blob" {
+        let limit = options
+            .entry("limit".into())
+            .or_insert_with(|| "65535".into())
+            .parse::<u64>()
+            .ok();
+        if limit.is_some_and(|limit| limit > 0xff) {
+            type_name = "binary".into();
+        }
+    }
+    if type_name == "virtual"
+        && let Some(expression) = options.get("as").cloned()
+    {
+        options.insert("as".into(), sql::canonical(&expression));
+    }
+    normalize_null_and_default(&mut options);
+    let sql_type = sql_type(&type_name, &mut options);
+    Some(Column {
         name: name.to_string(),
-        type_name: type_name.to_string(),
+        type_name,
+        sql_type,
         options,
-        renamed_from: keywords.get("renamed_from").and_then(string_value),
-        default_function: keywords.get("default").and_then(lambda_string),
+        renamed_from,
+        default_function,
         line,
+    })
+}
+
+/// `null: true`, `default: nil` and `stored: false` are the defaults, so they are dropped.
+fn normalize_null_and_default(options: &mut BTreeMap<String, String>) {
+    if options.get("stored").map(String::as_str) == Some("false") {
+        options.remove("stored");
+    }
+    if options.get("null").map(String::as_str) == Some("true") {
+        options.remove("null");
+    }
+    if options.get("default").map(String::as_str) == Some("nil") {
+        options.remove("default");
     }
 }
 
-fn index_from(columns: Vec<String>, keywords: &BTreeMap<String, Node<'_>>, line: usize) -> Index {
-    Index {
-        columns,
-        name: keywords.get("name").and_then(string_value),
-        unique: keywords.get("unique").map(source_text).as_deref() == Some("true"),
-        line,
+/// The MySQL type for a Rails type, following `type_to_sql` in ActiveRecord 8.1's MySQL adapter.
+/// Removes `limit:` and `size:` from `options` when they are folded into the type.
+fn sql_type(type_name: &str, options: &mut BTreeMap<String, String>) -> String {
+    let limit = options
+        .get("limit")
+        .and_then(|limit| limit.parse::<u64>().ok());
+    let has_limit = options.contains_key("limit");
+    // A limit that isn't an integer literal stays an option, and the type is kept as written
+    if has_limit && limit.is_none() {
+        return type_name.to_string();
     }
+    let size = options.get("size").cloned();
+    let sized = |base: &str, options: &mut BTreeMap<String, String>| -> Option<String> {
+        let size = match (&size, limit) {
+            (Some(size), _) => match size.as_str() {
+                "tiny" | "medium" | "long" => size.clone(),
+                _ => return None,
+            },
+            (None, Some(0..=0xff)) => "tiny".into(),
+            (None, None | Some(0x100..=0xffff)) => String::new(),
+            (None, Some(0x10000..=0xffffff)) => "medium".into(),
+            (None, Some(0x1000000..=0xffffffff)) => "long".into(),
+            (None, Some(_)) => return None,
+        };
+        options.remove("limit");
+        options.remove("size");
+        Some(format!("{size}{base}"))
+    };
+    let typed = match type_name {
+        "integer" => {
+            let sql = match limit {
+                Some(1) => "tinyint",
+                Some(2) => "smallint",
+                Some(3) => "mediumint",
+                None | Some(4) => "int",
+                Some(5..=8) => "bigint",
+                Some(_) => return type_name.to_string(),
+            };
+            options.remove("limit");
+            Some(sql.to_string())
+        }
+        "bigint" => {
+            options.remove("limit");
+            Some("bigint".into())
+        }
+        "string" => {
+            options.remove("limit");
+            Some(format!("varchar({})", limit.unwrap_or(255)))
+        }
+        "text" => sized("text", options),
+        "blob" => sized("blob", options),
+        "binary" => match limit {
+            Some(limit @ 0..=0xfff) if size.is_none() => {
+                options.remove("limit");
+                Some(format!("varbinary({limit})"))
+            }
+            _ => sized("blob", options),
+        },
+        "float" => {
+            let sql = match limit {
+                None | Some(0..=24) => "float",
+                Some(25..=53) => "double",
+                Some(_) => return type_name.to_string(),
+            };
+            options.remove("limit");
+            Some(sql.to_string())
+        }
+        "boolean" => Some("tinyint(1)".into()),
+        _ => None,
+    };
+    typed.unwrap_or_else(|| type_name.to_string())
+}
+
+fn join_path(dir: &str, path: &str) -> String {
+    if dir.is_empty() || path.starts_with('/') {
+        return path.to_string();
+    }
+    let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for part in path.split('/') {
+        match part {
+            "." | "" => {}
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+fn parent_dir(path: &str) -> String {
+    path.rsplit_once('/')
+        .map(|(dir, _)| dir.to_string())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -489,10 +945,13 @@ end
 
         let name = users.column("name").unwrap();
         assert_eq!(name.type_name, "string");
+        assert_eq!(name.sql_type, "varchar(255)");
         assert!(!name.nullable());
         assert_eq!(name.line, 3);
-        assert_eq!(users.column("email").unwrap().option("limit"), Some("191"));
+        assert_eq!(users.column("email").unwrap().sql_type, "varchar(191)");
         assert!(users.column("age").unwrap().nullable());
+        // Ridgepole's timestamps are NOT NULL by default
+        assert!(!users.column("created_at").unwrap().nullable());
 
         assert_eq!(users.indexes.len(), 1);
         let index = &users.indexes[0];
@@ -500,6 +959,49 @@ end
         assert_eq!(index.name.as_deref(), Some("index_users_on_email"));
         assert!(index.unique);
         assert!(schema.unknowns.is_empty());
+    }
+
+    #[test]
+    fn normalizes_column_types_like_rails_and_ridgepole() {
+        let schema = parse(
+            r#"
+create_table "t" do |t|
+  t.integer "i4", limit: 4
+  t.integer "i8", limit: 8
+  t.bigint "b8", limit: 8
+  t.integer "i1", limit: 1
+  t.text "long1", size: :long
+  t.text "long2", limit: 4294967295
+  t.longtext "long3"
+  t.text "plain"
+  t.binary "vb", limit: 16
+  t.mediumblob "mb"
+  t.binary "mb2", size: :medium
+  t.float "d", limit: 53
+  t.unsigned_bigint "ub"
+  t.string "s255", limit: 255
+end
+"#,
+        )
+        .unwrap();
+        let t = &schema.tables["t"];
+        let sql = |name: &str| t.column(name).unwrap().sql_type.clone();
+        assert_eq!(sql("i4"), "int");
+        assert_eq!(sql("i8"), "bigint");
+        assert_eq!(sql("b8"), "bigint");
+        assert_eq!(sql("i1"), "tinyint");
+        assert_eq!(sql("long1"), "longtext");
+        assert_eq!(sql("long2"), "longtext");
+        assert_eq!(sql("long3"), "longtext");
+        assert_eq!(sql("plain"), "text");
+        assert_eq!(sql("vb"), "varbinary(16)");
+        assert_eq!(sql("mb"), "mediumblob");
+        assert_eq!(sql("mb2"), "mediumblob");
+        assert_eq!(sql("d"), "double");
+        assert_eq!(sql("ub"), "bigint");
+        assert_eq!(t.column("ub").unwrap().option("unsigned"), Some("true"));
+        assert_eq!(sql("s255"), "varchar(255)");
+        assert!(t.columns.iter().all(|c| !c.options.contains_key("limit")));
     }
 
     #[test]
@@ -526,7 +1028,37 @@ end
     }
 
     #[test]
-    fn reads_foreign_keys() {
+    fn reads_index_hashes_on_columns_and_references() {
+        let schema = parse(
+            r#"
+create_table "users" do |t|
+  t.string "email", index: { name: "idx_email", unique: true }
+  t.string "code", index: {unique:true}
+  t.string "plain", index: false
+  t.references "team", index: { unique: true }
+  t.references "owner", index: false
+end
+"#,
+        )
+        .unwrap();
+        let indexes: Vec<_> = schema.tables["users"]
+            .indexes
+            .iter()
+            .map(|i| (i.key(), i.unique))
+            .collect();
+        assert_eq!(
+            indexes,
+            [
+                ("idx_email".to_string(), true),
+                ("code".to_string(), true),
+                ("team_id".to_string(), true),
+            ]
+        );
+        assert!(schema.unknowns.is_empty(), "{:?}", schema.unknowns);
+    }
+
+    #[test]
+    fn reads_foreign_keys_like_ridgepole() {
         let schema = parse(
             r#"
 create_table "teams" do |t|
@@ -540,6 +1072,7 @@ create_table "users" do |t|
 end
 
 add_foreign_key "users", "teams", column: "team_id", name: "fk_users_teams"
+add_foreign_key "teams", "orgs", column: ["org_id", "region_id"]
 "#,
         )
         .unwrap();
@@ -548,15 +1081,16 @@ add_foreign_key "users", "teams", column: "team_id", name: "fk_users_teams"
         let keys: Vec<_> = users
             .foreign_keys
             .iter()
-            .map(|fk| (fk.key(), fk.to_table.as_str()))
+            .map(|fk| (fk.effective_columns().join(","), fk.to_table.as_str()))
             .collect();
+        // Ridgepole doesn't pass `column:` for a singular name, so Rails infers it from to_table
         assert_eq!(
             keys,
             [
                 ("group_id".to_string(), "groups"),
-                ("owner_id".to_string(), "accounts"),
+                ("account_id".to_string(), "accounts"),
                 ("company_id".to_string(), "companies"),
-                ("fk_users_teams".to_string(), "teams"),
+                ("team_id".to_string(), "teams"),
             ]
         );
         assert_eq!(
@@ -564,12 +1098,16 @@ add_foreign_key "users", "teams", column: "team_id", name: "fk_users_teams"
                 .options
                 .get("on_delete")
                 .map(String::as_str),
-            Some(":cascade")
+            Some("cascade")
         );
         // Foreign keys aren't kept as column options (otherwise adding or removing one would look like a column change)
         assert_eq!(
             users.column("group_id").unwrap().option("foreign_key"),
             None
+        );
+        assert_eq!(
+            schema.tables["teams"].foreign_keys[0].effective_columns(),
+            ["org_id", "region_id"]
         );
         assert!(schema.unknowns.is_empty(), "{:?}", schema.unknowns);
     }
@@ -601,6 +1139,93 @@ add_check_constraint "users", "age < 200"
             ]
         );
         assert!(schema.unknowns.is_empty(), "{:?}", schema.unknowns);
+    }
+
+    #[test]
+    fn reads_table_options() {
+        let schema = parse(
+            r#"
+create_table "a", id: :bigint, force: :cascade do |t|
+end
+create_table "b", id: :integer, charset: "utf8mb4", collation: "utf8mb4_bin", comment: "x" do |t|
+end
+"#,
+        )
+        .unwrap();
+        assert!(schema.tables["a"].options.is_empty());
+        let b = &schema.tables["b"];
+        assert_eq!(b.option("id"), Some("integer"));
+        assert_eq!(b.option("charset"), Some("utf8mb4"));
+        assert_eq!(b.option("comment"), Some("x"));
+    }
+
+    #[test]
+    fn statements_with_unreadable_values_are_unknown() {
+        let schema = parse(
+            r#"
+create_table "users" do |t|
+  t.string "a", index: { name: NAME }
+  t.index ["b"], name: index_name
+  t.index ["c"], unique: UNIQUE
+  t.string "d", renamed_from: OLD
+end
+add_foreign_key "users", "teams", column: COLUMN
+create_table "users" do |t|
+end
+create_table "posts" do |t|
+  t.string "title"
+rescue
+end
+"#,
+        )
+        .unwrap();
+        assert_eq!(schema.unknowns.len(), 7, "{:?}", schema.unknowns);
+        assert!(!schema.tables.contains_key("posts"));
+    }
+
+    #[test]
+    fn default_names_match_no_name() {
+        let index = |name: Option<&str>, columns: &[&str]| Index {
+            columns: columns.iter().map(|c| (*c).to_string()).collect(),
+            name: name.map(String::from),
+            unique: false,
+            options: BTreeMap::new(),
+            line: 1,
+        };
+        assert_eq!(
+            index(Some("index_users_on_team_id"), &["team_id"]).match_key(&["users"]),
+            index(None, &["team_id"]).match_key(&["users"])
+        );
+        // Rails 7.1+ shortens long names with a hash (checked against ActiveRecord 8.1.4.1)
+        assert_eq!(
+            rails_index_name(
+                "subscription_payments",
+                &["organization_id".into(), "billing_period_start".into()]
+            ),
+            "idx_on_organization_id_billing_period_start_260c7619a5"
+        );
+    }
+
+    #[test]
+    fn reads_required_files() {
+        let files: BTreeMap<&str, &str> = [
+            ("schemata/users.schema", "create_table \"users\" do |t|\n  t.string \"name\"\nend\nrequire_relative \"posts\"\n"),
+            ("schemata/posts.rb", "create_table \"posts\" do |t|\nend\n"),
+        ]
+        .into();
+        let load = |path: &str| Ok(files.get(path).map(|s| (*s).to_string()));
+        let schema = parse_with(
+            "require \"schemata/users.schema\"\nadd_index \"users\", [\"name\"]\nrequire \"json\"\n",
+            &load,
+        )
+        .unwrap();
+        assert_eq!(schema.tables.keys().collect::<Vec<_>>(), ["posts", "users"]);
+        // Reported at the require line of the main file
+        assert_eq!(schema.tables["users"].column("name").unwrap().line, 1);
+        assert_eq!(schema.tables["users"].indexes.len(), 1);
+        // A library, not a file
+        assert_eq!(schema.unknowns.len(), 1);
+        assert_eq!(schema.unknowns[0].text, "require \"json\"");
     }
 
     #[test]

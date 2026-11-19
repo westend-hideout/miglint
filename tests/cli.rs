@@ -49,14 +49,14 @@ fn reports_dangerous_changes_and_exits_with_1() {
     );
     assert!(
         out.stdout.contains(
-            "warning[change-column-type]: changing the type of orders.amount from integer to bigint"
+            "warning[change-column-type]: changing the type of orders.amount from int to bigint"
         ),
         "{}",
         out.stdout
     );
     assert!(
         out.stdout
-            .contains("warning[add-index]: adding an index on users (email)"),
+            .contains("warning[add-index]: adding a unique index on users (email)"),
         "{}",
         out.stdout
     );
@@ -294,7 +294,7 @@ fn rejects_removing_a_column_without_ignored_columns() {
     assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
     assert!(
         out.stdout
-            .contains("\"nickname\" is not in ignored_columns of User (app/models/user.rb:1)."),
+            .contains("\"nickname\" is not in ignored_columns of User (app/models/user.rb:1) at the merge base"),
         "{}",
         out.stdout
     );
