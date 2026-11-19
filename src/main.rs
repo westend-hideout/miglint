@@ -6,10 +6,10 @@ use clap::{Parser, ValueEnum};
 
 use miglint::config::{self, Config};
 use miglint::git::Repo;
-use miglint::models::{IgnoredStatus, Model, ignored_status, parse_models};
+use miglint::models::{IgnoredStatus, Models, ignored_status};
 use miglint::report::{Paths, render, render_github};
 use miglint::rules::Severity;
-use miglint::schema::Schema;
+use miglint::schema::{Schema, join_path};
 use miglint::{diff, rules, schema};
 
 /// Schema files to look for when no path is given, in order.
@@ -68,28 +68,60 @@ fn run(cli: &Cli) -> Result<bool> {
         Some(path) => path.clone(),
         None => find_default_path()?,
     };
-    let new = parse_schema(&read(&path)?, &path.display().to_string())?;
     let new_label = path.display().to_string();
+    let new = parse_schema(&read(&path)?, &new_label, &fs_loader(dir_of(&path)))?;
 
+    let mut notices = Vec::new();
     // Only when comparing with git can models' ignored_columns be compared with the deployed state
     let mut git_base = None;
     let (old, old_label) = match &cli.old {
         Some(old_path) => {
             let label = old_path.display().to_string();
-            (parse_schema(&read(old_path)?, &label)?, label)
+            let source = read(old_path)?;
+            (
+                parse_schema(&source, &label, &fs_loader(dir_of(old_path)))?,
+                label,
+            )
         }
         None => {
-            let repo = Repo::discover(
-                path.parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new(".")),
-            )?;
+            let repo = Repo::discover(dir_of(&path))?;
             let base = repo.merge_base(cli.base.as_deref())?;
-            let label = format!("{}:{}", base.name, repo.relative(&path)?);
-            // If the file doesn't exist at the merge base, treat it as created from an empty schema
-            let source = repo.show(&base.commit, &path)?.unwrap_or_default();
-            git_base = Some((repo, base.commit));
-            (parse_schema(&source, &label)?, label)
+            let relative = repo.relative(&path)?;
+            let label = format!("{}:{relative}", base.name);
+            let schema_dir = parent_dir(&relative);
+            let old = match repo.show(&base.commit, &path)? {
+                Some(source) => {
+                    let load = |required: &str| -> Result<Option<String>> {
+                        if required.starts_with('/') {
+                            return Ok(None);
+                        }
+                        repo.show_relative(&base.commit, &join_path(&schema_dir, required))?
+                            .map(|bytes| String::from_utf8(bytes).context("not UTF-8"))
+                            .transpose()
+                    };
+                    parse_schema(&source, &label, &load)?
+                }
+                // Treated as created from an empty schema, which is reported so that it is never silent
+                None => {
+                    let mut found_instead = None;
+                    for candidate in DEFAULT_PATHS {
+                        if candidate != relative
+                            && repo.show_relative(&base.commit, candidate)?.is_some()
+                        {
+                            found_instead = Some(candidate);
+                            break;
+                        }
+                    }
+                    notices.push(rules::missing_base_schema(
+                        &base.name,
+                        &relative,
+                        found_instead,
+                    ));
+                    Schema::default()
+                }
+            };
+            git_base = Some((repo, base.commit, relative));
+            (old, label)
         }
     };
 
@@ -97,29 +129,30 @@ fn run(cli: &Cli) -> Result<bool> {
     let removes_columns = operations
         .iter()
         .any(|operation| matches!(operation, diff::Operation::RemoveColumn { .. }));
-    let new_models = match &git_base {
-        Some((repo, _)) if removes_columns => read_models(repo.root())?,
-        _ => Vec::new(),
+    let (base_models, head_models, models_dir) = match &git_base {
+        Some((repo, commit, relative)) if removes_columns => {
+            let models_dir = models_dir_for(relative);
+            (
+                read_base_models(repo, commit, &models_dir)?,
+                read_head_models(repo.root(), &models_dir)?,
+                models_dir,
+            )
+        }
+        _ => (Models::default(), Models::default(), String::new()),
     };
-    let findings = rules::check(&operations, |table, column| match &git_base {
+    let mut findings = notices;
+    findings.extend(rules::check(&operations, |table, column| match &git_base {
         None => IgnoredStatus::NotChecked,
-        Some((repo, commit)) => ignored_status(table, column, &new_models, |relative| {
-            // If it can't be read, treat the model as absent at the merge base (i.e. not deployed)
-            repo.show_relative(commit, relative)
-                .ok()
-                .flatten()
-                .map(|source| parse_models(relative, &source))
-                .unwrap_or_default()
-        }),
-    });
+        Some(_) => ignored_status(table, column, &base_models, &head_models, &models_dir),
+    }));
 
     // Look for the config file at the repository root when using git, otherwise in the current directory
     let config_path = match (&cli.config, &git_base) {
         (Some(path), _) => path.clone(),
-        (None, Some((repo, _))) => repo.root().join(config::FILE_NAME),
+        (None, Some((repo, _, _))) => repo.root().join(config::FILE_NAME),
         (None, None) => PathBuf::from(config::FILE_NAME),
     };
-    let config = Config::load(&config_path)?;
+    let config = Config::load(&config_path, cli.config.is_some())?;
     let (suppressed, findings): (Vec<_>, Vec<_>) = findings
         .into_iter()
         .partition(|finding| config.ignores(finding));
@@ -136,7 +169,7 @@ fn run(cli: &Cli) -> Result<bool> {
         Format::Github => {
             // Annotation paths are relative to the repository root. Without git, use the given path as is
             let new_path = match &git_base {
-                Some((repo, _)) => repo.relative(&path)?,
+                Some((_, _, relative)) => relative.clone(),
                 None => new_label.clone(),
             };
             render_github(&findings, suppressed.len(), &new_path)
@@ -148,24 +181,88 @@ fn run(cli: &Cli) -> Result<bool> {
         .any(|finding| finding.severity == Severity::Error))
 }
 
+/// Looks for a schema file in the current directory, then at the git repository root.
 fn find_default_path() -> Result<PathBuf> {
-    match DEFAULT_PATHS
-        .iter()
-        .map(PathBuf::from)
-        .find(|path| path.is_file())
-    {
-        Some(path) => Ok(path),
-        None => bail!(
-            "no schema file found (looked for {}); pass a path",
-            DEFAULT_PATHS.join(", ")
-        ),
+    let mut directories = vec![PathBuf::from(".")];
+    if let Ok(repo) = Repo::discover(Path::new(".")) {
+        directories.push(repo.root().to_path_buf());
+    }
+    for directory in &directories {
+        for candidate in DEFAULT_PATHS {
+            let path = directory.join(candidate);
+            if path.is_file() {
+                return Ok(path
+                    .strip_prefix(".")
+                    .map(Path::to_path_buf)
+                    .unwrap_or(path));
+            }
+        }
+    }
+    bail!(
+        "no schema file found (looked for {}); pass a path",
+        DEFAULT_PATHS.join(", ")
+    )
+}
+
+fn dir_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn parent_dir(relative: &str) -> String {
+    relative
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.to_string())
+        .unwrap_or_default()
+}
+
+/// The Rails app's `app/models`, relative to the repository root. The app root is the directory of the
+/// schema file, or its parent if the file is in `db/` (so a Rails app in a subdirectory of a monorepo works).
+fn models_dir_for(schema: &str) -> String {
+    let dir = parent_dir(schema);
+    let root = match dir.rsplit_once('/') {
+        Some((parent, "db")) => parent.to_string(),
+        None if dir == "db" => String::new(),
+        _ => dir,
+    };
+    join_path(&root, "app/models")
+}
+
+/// Reads a file that the schema `require`s, relative to the schema file's directory.
+fn fs_loader(dir: &Path) -> impl Fn(&str) -> Result<Option<String>> + '_ {
+    move |required: &str| {
+        let path = if required.starts_with('/') {
+            PathBuf::from(required)
+        } else {
+            dir.join(required)
+        };
+        if path.is_file() {
+            read(&path).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 }
 
-/// Reads all models under `app/models` in the working tree.
-fn read_models(root: &Path) -> Result<Vec<Model>> {
-    let mut models = Vec::new();
-    let mut directories = vec![root.join("app/models")];
+/// Reads the models under `models_dir` at the merge base.
+fn read_base_models(repo: &Repo, commit: &str, models_dir: &str) -> Result<Models> {
+    let files: Vec<String> = repo
+        .list_files(commit, models_dir)?
+        .into_iter()
+        .filter(|path| path.ends_with(".rb"))
+        .collect();
+    let mut models = Models::default();
+    for (path, source) in repo.read_files(commit, &files)? {
+        models.add_file(&path, &source);
+    }
+    Ok(models)
+}
+
+/// Reads the models under `models_dir` in the working tree.
+fn read_head_models(root: &Path, models_dir: &str) -> Result<Models> {
+    let mut models = Models::default();
+    let mut directories = vec![root.join(models_dir)];
     while let Some(directory) = directories.pop() {
         let Ok(entries) = std::fs::read_dir(&directory) else {
             continue;
@@ -180,7 +277,9 @@ fn read_models(root: &Path) -> Result<Vec<Model>> {
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy())
                     .collect();
-                models.extend(parse_models(&relative.join("/"), &read(&path)?));
+                let source = std::fs::read(&path)
+                    .with_context(|| format!("cannot read {}", path.display()))?;
+                models.add_file(&relative.join("/"), &source);
             }
         }
     }
@@ -191,6 +290,6 @@ fn read(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
-fn parse_schema(source: &str, label: &str) -> Result<Schema> {
-    schema::parse(source).with_context(|| format!("cannot parse {label}"))
+fn parse_schema(source: &str, label: &str, load: &schema::Loader<'_>) -> Result<Schema> {
+    schema::parse_with(source, load).with_context(|| format!("cannot parse {label}"))
 }

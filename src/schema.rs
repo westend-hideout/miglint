@@ -897,7 +897,8 @@ fn sql_type(type_name: &str, options: &mut BTreeMap<String, String>) -> String {
     typed.unwrap_or_else(|| type_name.to_string())
 }
 
-fn join_path(dir: &str, path: &str) -> String {
+/// Joins a `/`-separated relative path to a directory, resolving `.` and `..`.
+pub fn join_path(dir: &str, path: &str) -> String {
     if dir.is_empty() || path.starts_with('/') {
         return path.to_string();
     }

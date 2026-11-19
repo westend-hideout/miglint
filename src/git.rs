@@ -1,10 +1,15 @@
-//! Reads the old schema from git.
+//! Reads the old schema and models from git.
 //!
 //! Calls the `git` command instead of using a git library. git is installed both in CI and locally,
 //! so this avoids an extra dependency.
+//!
+//! Whether a file exists at a commit is decided from the tree (`git ls-tree`), and reading its contents
+//! must then succeed: a blob that can't be read (for example in a partial clone that can't fetch it)
+//! is an error, never "the file didn't exist", which would hide every change in it.
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
@@ -16,7 +21,7 @@ pub struct Repo {
 impl Repo {
     /// Finds the repository containing `dir`.
     pub fn discover(dir: &Path) -> Result<Self> {
-        let root = git(dir, &["rev-parse", "--show-toplevel"])
+        let root = git_text(dir, &["rev-parse", "--show-toplevel"])
             .context("run inside a git repository, or pass the old file with --old")?;
         let root = PathBuf::from(root.trim());
         let root = root
@@ -39,8 +44,12 @@ impl Repo {
             }
             None => self.default_base()?,
         };
-        let commit = git(&self.root, &["merge-base", &name, "HEAD"])
-            .with_context(|| format!("no merge base between {name} and HEAD"))?;
+        let commit = git_text(&self.root, &["merge-base", &name, "HEAD"]).with_context(|| {
+            format!(
+                "no merge base between {name} and HEAD; in a shallow clone, fetch the full history \
+                 (e.g. actions/checkout with fetch-depth: 0)"
+            )
+        })?;
         Ok(Base {
             name,
             commit: commit.trim().to_string(),
@@ -49,16 +58,98 @@ impl Repo {
 
     /// The contents of `path` at `commit`. `None` if the file didn't exist then.
     pub fn show(&self, commit: &str, path: &Path) -> Result<Option<String>> {
-        self.show_relative(commit, &self.relative(path)?)
+        let relative = self.relative(path)?;
+        self.show_relative(commit, &relative)?
+            .map(|bytes| {
+                String::from_utf8(bytes)
+                    .with_context(|| format!("{commit}:{relative} is not UTF-8"))
+            })
+            .transpose()
     }
 
     /// The contents of `relative` (relative to the repository root) at `commit`. `None` if it doesn't exist.
-    pub fn show_relative(&self, commit: &str, relative: &str) -> Result<Option<String>> {
-        let spec = format!("{commit}:{relative}");
-        if git(&self.root, &["cat-file", "-e", &spec]).is_err() {
+    pub fn show_relative(&self, commit: &str, relative: &str) -> Result<Option<Vec<u8>>> {
+        let listing = git(&self.root, &["ls-tree", "-z", commit, "--", relative])?;
+        let Some(entry) = listing
+            .split(|byte| *byte == 0)
+            .find(|entry| !entry.is_empty())
+        else {
             return Ok(None);
+        };
+        // `<mode> <type> <object>\t<path>`
+        let entry = String::from_utf8_lossy(entry);
+        let mut fields = entry.split(['\t', ' ']);
+        let (_, kind, object) = (fields.next(), fields.next(), fields.next());
+        match (kind, object) {
+            (Some("blob"), Some(object)) => git(&self.root, &["cat-file", "blob", object])
+                .map(Some)
+                .with_context(|| format!("cannot read {relative} at {commit}")),
+            _ => bail!("{relative} at {commit} is not a file"),
         }
-        git(&self.root, &["show", &spec]).map(Some)
+    }
+
+    /// The files under `dir` (relative to the repository root) at `commit`.
+    pub fn list_files(&self, commit: &str, dir: &str) -> Result<Vec<String>> {
+        let listing = git(
+            &self.root,
+            &["ls-tree", "-r", "-z", "--name-only", commit, "--", dir],
+        )?;
+        Ok(listing
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
+
+    /// Reads several files at `commit` with one `git cat-file --batch`. Every file must exist and be readable.
+    pub fn read_files(&self, commit: &str, paths: &[String]) -> Result<Vec<(String, Vec<u8>)>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("cannot run git")?;
+        let mut stdin = child.stdin.take().context("cannot write to git")?;
+        let requests: String = paths
+            .iter()
+            .map(|path| format!("{commit}:{path}\n"))
+            .collect();
+        let writer = std::thread::spawn(move || stdin.write_all(requests.as_bytes()));
+
+        let mut stdout = BufReader::new(child.stdout.take().context("cannot read from git")?);
+        let mut files = Vec::new();
+        for path in paths {
+            let mut header = String::new();
+            stdout.read_line(&mut header)?;
+            // `<object> blob <size>`, or `<spec> missing`
+            let fields: Vec<&str> = header.split_whitespace().collect();
+            let size = match fields.as_slice() {
+                [_, "blob", size] => size.parse::<usize>()?,
+                _ => bail!("cannot read {path} at {commit}: {}", header.trim()),
+            };
+            let mut content = vec![0; size];
+            stdout.read_exact(&mut content)?;
+            let mut newline = [0; 1];
+            stdout.read_exact(&mut newline)?;
+            files.push((path.clone(), content));
+        }
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("cannot write to git"))??;
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            bail!(
+                "git cat-file --batch failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(files)
     }
 
     /// The repository root.
@@ -82,7 +173,7 @@ impl Repo {
     }
 
     fn default_base(&self) -> Result<String> {
-        let origin_head = git(
+        let origin_head = git_text(
             &self.root,
             &[
                 "symbolic-ref",
@@ -127,7 +218,7 @@ pub struct Base {
 }
 
 /// Runs `git` in `dir` and returns stdout. On failure, returns stderr as the error.
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -135,11 +226,19 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .output()
         .context("cannot run git")?;
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
-            "git {} failed: {}",
+            "git {} failed{}",
             args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
+            match stderr.trim() {
+                "" => String::new(),
+                message => format!(": {message}"),
+            }
         );
     }
-    String::from_utf8(output.stdout).context("git output is not UTF-8")
+    Ok(output.stdout)
+}
+
+fn git_text(dir: &Path, args: &[&str]) -> Result<String> {
+    String::from_utf8(git(dir, args)?).context("git output is not UTF-8")
 }

@@ -187,11 +187,11 @@ fn check_one(
                      {reason}\nAdd \"{name}\" to ignored_columns and deploy it first, then remove the column."
                 ),
                 IgnoredStatus::Unreadable { model } => format!(
-                    "Could not read {model} statically, so miglint can't verify that \"{name}\" is already in ignored_columns.\n\
+                    "Could not read {model}, so miglint can't verify that \"{name}\" is already in ignored_columns.\n\
                      {reason}\nMake sure \"{name}\" is in ignored_columns and that the change is deployed."
                 ),
-                IgnoredStatus::NoModel => format!(
-                    "No model using table {table} was found in app/models, so ignored_columns can't be checked.\n\
+                IgnoredStatus::NoModel { models_dir } => format!(
+                    "No model using table {table} was found in {models_dir} at the merge base, so ignored_columns can't be checked.\n\
                      {reason}\nAdd \"{name}\" to the model's ignored_columns and deploy it first, then remove the column.\n\
                      If the table name can't be inferred from the model's class name, add self.table_name to the model so miglint can find it."
                 ),
