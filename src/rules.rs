@@ -428,7 +428,11 @@ fn check_change_column(
             format!("shrinking {column} ({description})"),
             shrink_help.to_string(),
         ));
-    } else if before.sql_type != after.sql_type && !widens_in_place(before, after, table_charset) {
+    } else if before.sql_type != after.sql_type
+        && !widens_in_place(before, after, table_charset)
+        && !same_storage_type(&before.sql_type, &after.sql_type)
+        && !appends_members(&before.sql_type, &after.sql_type)
+    {
         findings.push(finding(
             "change-column-type",
             Severity::Warning,
@@ -437,7 +441,8 @@ fn check_change_column(
                 before.sql_type, after.sql_type
             ),
             "In MySQL, changing a column type copies the table and blocks writes while it runs.\n\
-             (Only widening a VARCHAR or VARBINARY whose byte length stays on the same side of 255 bytes is done in place.)\n\
+             (Only these are done in place: widening a VARCHAR or VARBINARY whose byte length stays on the same side of 255 bytes, \
+             and adding ENUM or SET members at the end without growing the storage size.)\n\
              Check the table size, and make sure no data gets truncated or fails to convert."
                 .to_string(),
         ));
@@ -630,6 +635,86 @@ fn widens_in_place(before: &Column, after: &Column, table_charset: Option<&str>)
         }
     };
     (old * bytes_per_char <= 255) == (new * bytes_per_char <= 255)
+}
+
+/// `t.boolean` (`tinyint(1)`) and `t.integer limit: 1` (`tinyint`) differ only in the display width,
+/// which MySQL changes with INSTANT.
+fn same_storage_type(before: &str, after: &str) -> bool {
+    let base = |sql_type: &str| -> String {
+        if sql_type == "tinyint(1)" {
+            "tinyint".to_string()
+        } else {
+            sql_type.to_string()
+        }
+    };
+    base(before) == base(after)
+}
+
+/// Adding ENUM or SET members at the end is INSTANT as long as the storage size doesn't grow.
+/// Any other change to the members (inserting, reordering, removing, renaming) copies the table.
+fn appends_members(before: &str, after: &str) -> bool {
+    let (Some((old_kind, old)), Some((new_kind, new))) = (members(before), members(after)) else {
+        return false;
+    };
+    old_kind == new_kind
+        && new.starts_with(&old)
+        && storage_bytes(old_kind, old.len()) == storage_bytes(new_kind, new.len())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberType {
+    Enum,
+    Set,
+}
+
+/// The storage size of an ENUM (1 or 2 bytes) or SET (1, 2, 3, 4 or 8 bytes) with `count` members.
+fn storage_bytes(kind: MemberType, count: usize) -> usize {
+    match kind {
+        MemberType::Enum if count <= 0xff => 1,
+        MemberType::Enum => 2,
+        MemberType::Set => match count.div_ceil(8) {
+            bytes @ 0..=4 => bytes,
+            _ => 8,
+        },
+    }
+}
+
+/// The members of `enum('a','b')` or `set('a','b')` as written, quotes included, ignoring whitespace
+/// between them. `None` for other types or anything that can't be read.
+fn members(sql_type: &str) -> Option<(MemberType, Vec<&str>)> {
+    let (kind, rest) = sql_type.trim().split_once('(')?;
+    let kind = match kind.trim().to_ascii_lowercase().as_str() {
+        "enum" => MemberType::Enum,
+        "set" => MemberType::Set,
+        _ => return None,
+    };
+    let mut rest = rest.strip_suffix(')')?.trim_start();
+    let mut members = Vec::new();
+    loop {
+        let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        // The closing quote: a doubled quote or a backslash escape stays inside the member
+        let mut end = None;
+        let mut chars = rest.char_indices().skip(1).peekable();
+        while let Some((i, c)) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if c == quote {
+                if chars.peek().is_some_and(|(_, next)| *next == quote) {
+                    chars.next();
+                } else {
+                    end = Some(i);
+                    break;
+                }
+            }
+        }
+        let end = end?;
+        members.push(&rest[..=end]);
+        rest = rest[end + 1..].trim_start();
+        if rest.is_empty() {
+            return Some((kind, members));
+        }
+        rest = rest.strip_prefix(',')?.trim_start();
+    }
 }
 
 #[cfg(test)]
@@ -1104,6 +1189,69 @@ t.string "bio""#
                 &table("", r#"t.binary "b", limit: 20"#)
             ),
             []
+        );
+    }
+
+    /// Verified on MySQL 8.0.46 with ALGORITHM=INSTANT / INPLACE, LOCK=NONE.
+    #[test]
+    fn appending_enum_and_set_members_is_done_in_place() {
+        let column = |sql_type: &str| users(&format!("t.column \"e\", \"{sql_type}\""));
+        let members = |kind: &str, n: usize| {
+            let list: Vec<String> = (0..n).map(|i| format!("'v{i}'")).collect();
+            format!("{kind}({})", list.join(","))
+        };
+        for (before, after) in [
+            ("enum('a','b')".to_string(), "enum('a','b','c')".to_string()),
+            // Only whitespace between members differs
+            ("enum('a', 'b')".to_string(), "enum('a','b')".to_string()),
+            ("set('a','b')".to_string(), "set('a','b','c')".to_string()),
+            (members("enum", 254), members("enum", 255)),
+            (members("enum", 256), members("enum", 300)),
+            (members("set", 7), members("set", 8)),
+            (members("set", 33), members("set", 40)),
+        ] {
+            assert_eq!(
+                check_sources(&column(&before), &column(&after)),
+                [],
+                "{before} -> {after}"
+            );
+        }
+        for (before, after) in [
+            // Inserting, reordering, removing or renaming a member copies the table
+            ("enum('a','b')".to_string(), "enum('a','x','b')".to_string()),
+            ("enum('a','b')".to_string(), "enum('b','a')".to_string()),
+            ("enum('a','b','c')".to_string(), "enum('a','b')".to_string()),
+            ("enum('a','b')".to_string(), "enum('a','B')".to_string()),
+            ("enum('a','b')".to_string(), "set('a','b','c')".to_string()),
+            // The storage size grows: 1 -> 2 bytes for enum, 1 -> 2 and 4 -> 8 bytes for set
+            (members("enum", 255), members("enum", 256)),
+            (members("set", 8), members("set", 9)),
+            (members("set", 32), members("set", 33)),
+        ] {
+            assert_eq!(
+                check_sources(&column(&before), &column(&after)),
+                [("change-column-type", Severity::Warning)],
+                "{before} -> {after}"
+            );
+        }
+    }
+
+    /// Verified on MySQL 8.0.46 with ALGORITHM=INSTANT: only the display width differs.
+    #[test]
+    fn switching_between_boolean_and_tinyint_is_done_in_place() {
+        for (before, after) in [
+            (r#"t.boolean "flag""#, r#"t.integer "flag", limit: 1"#),
+            (r#"t.integer "flag", limit: 1"#, r#"t.boolean "flag""#),
+        ] {
+            assert_eq!(
+                check_sources(&users(before), &users(after)),
+                [],
+                "{before} -> {after}"
+            );
+        }
+        assert_eq!(
+            check_sources(&users(r#"t.boolean "flag""#), &users(r#"t.integer "flag""#)),
+            [("change-column-type", Severity::Warning)]
         );
     }
 
