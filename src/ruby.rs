@@ -8,7 +8,11 @@ pub(crate) fn method_name(call: &CallNode<'_>) -> String {
     String::from_utf8_lossy(call.name().as_slice()).into_owned()
 }
 
+/// The key under which `split_arguments` records a `**splat` or a keyword whose key isn't a literal.
+pub(crate) const UNREADABLE_KEYWORD: &str = "**";
+
 /// Splits a call's arguments into positional and keyword arguments.
+/// A `**splat` or a non-literal key is recorded under `UNREADABLE_KEYWORD`.
 pub(crate) fn split_arguments<'pr>(
     call: &CallNode<'pr>,
 ) -> (Vec<Node<'pr>>, BTreeMap<String, Node<'pr>>) {
@@ -20,10 +24,19 @@ pub(crate) fn split_arguments<'pr>(
     for argument in arguments.arguments().iter() {
         if let Some(hash) = argument.as_keyword_hash_node() {
             for element in hash.elements().iter() {
-                if let Some(assoc) = element.as_assoc_node()
-                    && let Some(key) = string_value(&assoc.key())
-                {
-                    keywords.insert(key, assoc.value());
+                match element.as_assoc_node() {
+                    Some(assoc) => match string_value(&assoc.key()) {
+                        Some(key) => {
+                            keywords.insert(key, assoc.value());
+                        }
+                        None => {
+                            keywords.insert(UNREADABLE_KEYWORD.to_string(), assoc.value());
+                        }
+                    },
+                    // `**options`: its keys can't be known
+                    None => {
+                        keywords.insert(UNREADABLE_KEYWORD.to_string(), element);
+                    }
                 }
             }
         } else {

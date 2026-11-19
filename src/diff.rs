@@ -58,6 +58,8 @@ pub enum Operation {
         table: String,
         before: Column,
         after: Column,
+        /// The table's charset (from `charset:` or `collation:`), if written.
+        table_charset: Option<String>,
     },
     AddIndex {
         table: String,
@@ -253,6 +255,7 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
                         table: table.clone(),
                         before: old_column.clone(),
                         after: new_column.clone(),
+                        table_charset: charset_of(new.option("charset"), new.option("collation")),
                     });
                 }
             }
@@ -356,25 +359,35 @@ fn diff_keyed<T: Clone>(
     new_key: impl Fn(&T) -> String,
     same: impl Fn(&T, &T) -> bool,
 ) -> (Vec<T>, Vec<T>) {
-    let added = new
-        .iter()
-        .filter(|item| {
-            old.iter()
-                .find(|other| old_key(other) == new_key(item))
-                .is_none_or(|other| !same(other, item))
-        })
-        .cloned()
-        .collect();
-    let removed = old
-        .iter()
-        .filter(|item| {
-            new.iter()
-                .find(|other| new_key(other) == old_key(item))
-                .is_none_or(|other| !same(item, other))
-        })
-        .cloned()
-        .collect();
+    // Items with the same key are paired in order, so that a second item with a key already used
+    // (e.g. a foreign key with a default name next to an unnamed one) is still reported
+    let mut unmatched_old: Vec<Option<&T>> = old.iter().map(Some).collect();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for item in new {
+        let key = new_key(item);
+        let partner = unmatched_old
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|other| old_key(other) == key))
+            .and_then(Option::take);
+        match partner {
+            Some(other) if same(other, item) => {}
+            Some(other) => {
+                added.push(item.clone());
+                removed.push(other.clone());
+            }
+            None => added.push(item.clone()),
+        }
+    }
+    removed.extend(unmatched_old.into_iter().flatten().cloned());
     (added, removed)
+}
+
+/// The charset given directly, or the one a collation belongs to (`utf8mb4_bin` -> `utf8mb4`).
+pub fn charset_of(charset: Option<&str>, collation: Option<&str>) -> Option<String> {
+    charset
+        .or_else(|| collation.and_then(|collation| collation.split('_').next()))
+        .map(str::to_lowercase)
 }
 
 /// Unknown statements are compared as a multiset of their texts, so that a statement added a second time is reported.
@@ -606,22 +619,20 @@ end
     }
 
     #[test]
-    fn check_constraints_ignore_how_mysql_rewrites_the_expression() {
-        let old = r#"
-create_table "users" do |t|
-  t.check_constraint "age >= 0 AND age < 200", name: "c1"
-  t.check_constraint "name IN ('a', 'b')", name: "c2"
-  t.check_constraint "char_length(name) > 0"
-end
-"#;
-        let exported = r#"
-create_table "users" do |t|
-  t.check_constraint "(`age` >= 0) and (`age` < 200)", name: "c1"
-  t.check_constraint "`name` in (_utf8mb4'a',_utf8mb4'b')", name: "c2"
-  t.check_constraint "char_length(`name`) > 0"
-end
-"#;
-        assert!(diff_sources(old, exported).is_empty());
+    fn check_constraint_expressions_are_compared_as_written() {
+        let old = "create_table \"users\" do |t|\n  t.check_constraint \"age >= 0 AND age < 200\", name: \"c1\"\nend\n";
+        // Only whitespace is ignored
+        let spaced = "create_table \"users\" do |t|\n  t.check_constraint \"age>=0  AND age<200\", name: \"c1\"\nend\n";
+        assert!(diff_sources(old, spaced).is_empty());
+        // MySQL's rewrite is reported, so that no real change can be hidden
+        let exported = "create_table \"users\" do |t|\n  t.check_constraint \"(`age` >= 0) and (`age` < 200)\", name: \"c1\"\nend\n";
+        assert_eq!(
+            summarize(&diff_sources(old, exported)),
+            [
+                "add_check_constraint users c1",
+                "remove_check_constraint users c1"
+            ]
+        );
     }
 
     #[test]
