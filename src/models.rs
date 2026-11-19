@@ -28,8 +28,6 @@ pub struct Model {
     pub superclass: Option<String>,
     /// The modules and classes the class is defined in, outermost first (for resolving constants).
     pub namespace: Vec<String>,
-    /// The enclosing class, if the class is nested in a class (Rails prefixes its table name).
-    pub enclosing_class: Option<String>,
     pub table_name: TableName,
     pub ignored_columns: Setting,
     pub only_columns: Setting,
@@ -96,7 +94,8 @@ impl Ignored {
 }
 
 impl Models {
-    /// Adds the classes of one model file.
+    /// Adds the classes of one model file. A class defined again (in this or an earlier file) is merged
+    /// into the earlier definition, as Ruby reopens the class.
     pub fn add_file(&mut self, path: &str, source: &[u8]) {
         let result = ruby_prism::parse(source);
         if result.errors().next().is_some() {
@@ -112,39 +111,81 @@ impl Models {
             }
         }
         let root = result.node();
+        let mut found = Vec::new();
         if let Some(program) = root.as_program_node() {
             let mut reader = FileReader {
                 path,
                 text: &text,
-                models: &mut self.models,
+                models: &mut found,
             };
             for statement in program.statements().body().iter() {
-                reader.collect(&statement, &[], None);
+                reader.collect(&statement, &[]);
+            }
+        }
+        for model in found {
+            match self
+                .models
+                .iter_mut()
+                .find(|m| m.class_name == model.class_name)
+            {
+                Some(existing) => reopen(existing, model),
+                None => self.models.push(model),
             }
         }
     }
 
-    fn find(&self, name: &str, namespace: &[String]) -> Option<&Model> {
-        // `::User` is absolute; otherwise look in the enclosing namespaces from the innermost
+    fn by_name(&self, class_name: &str) -> Option<&Model> {
+        self.models.iter().find(|m| m.class_name == class_name)
+    }
+
+    /// Resolves a constant as Ruby would from inside `namespace`: from the innermost scope outward.
+    /// `exclude` is the class being defined, which doesn't exist yet when its superclass is evaluated.
+    fn find(&self, name: &str, namespace: &[String], exclude: &str) -> Option<&Model> {
         if let Some(absolute) = name.strip_prefix("::") {
-            return self.models.iter().find(|m| m.class_name == absolute);
+            return self.by_name(absolute);
         }
         (0..=namespace.len()).rev().find_map(|depth| {
             let mut candidate = namespace[..depth].to_vec();
             candidate.push(name.to_string());
             let candidate = candidate.join("::");
-            self.models.iter().find(|m| m.class_name == candidate)
+            if candidate == exclude {
+                return None;
+            }
+            self.by_name(&candidate)
         })
     }
 
     fn superclass_of(&self, model: &Model) -> Option<&Model> {
         let superclass = model.superclass.as_deref()?;
-        self.find(superclass, &model.namespace)
-            .filter(|found| found.class_name != model.class_name)
+        self.find(superclass, &model.namespace, &model.class_name)
     }
 
-    /// The table a model uses, following `reset_table_name`. `None` for abstract classes, and for classes
-    /// whose table name can't be read (`Err`).
+    /// Whether the class descends from ActiveRecord::Base (directly, through ApplicationRecord,
+    /// or through classes in app/models). Other classes in app/models aren't models.
+    pub fn is_record(&self, model: &Model) -> bool {
+        let mut current = model;
+        for _ in 0..32 {
+            if current.is_abstract {
+                return true;
+            }
+            match self.superclass_of(current) {
+                Some(parent) => current = parent,
+                None => {
+                    return matches!(
+                        current
+                            .superclass
+                            .as_deref()
+                            .map(|s| s.trim_start_matches("::")),
+                        Some("ActiveRecord::Base" | "ApplicationRecord")
+                    );
+                }
+            }
+        }
+        false
+    }
+
+    /// The table a model uses, following ActiveRecord's `reset_table_name`. `None` for an abstract class
+    /// without a table name. `Err` if a table name on the way can't be read statically.
     pub fn table_of(&self, model: &Model) -> Result<Option<String>, UnreadableTableName> {
         self.table_of_depth(model, 0)
     }
@@ -157,40 +198,45 @@ impl Models {
         if depth > 32 {
             return Err(UnreadableTableName);
         }
-        if model.is_abstract {
-            return Ok(None);
-        }
         match &model.table_name {
             TableName::Explicit(name) => return Ok(Some(name.clone())),
             TableName::Unreadable => return Err(UnreadableTableName),
             TableName::Inferred => {}
         }
-        match self.superclass_of(model) {
-            // STI subclasses always use their superclass's table
-            Some(parent) if !parent.is_abstract => self.table_of_depth(parent, depth + 1),
-            // An abstract superclass with an explicit table_name gives it to its subclasses
-            Some(parent) => match &parent.table_name {
-                TableName::Explicit(name) => Ok(Some(name.clone())),
-                _ => self.compute_table_name(model, depth),
+        let parent = self.superclass_of(model);
+        if model.is_abstract {
+            // An abstract class has its superclass's table name (none for ActiveRecord::Base)
+            return match parent {
+                Some(parent) => self.table_of_depth(parent, depth + 1),
+                None => Ok(None),
+            };
+        }
+        match parent {
+            // Below an abstract class: its table name if it has one, otherwise computed
+            Some(parent) if parent.is_abstract => match self.table_of_depth(parent, depth + 1)? {
+                Some(name) => Ok(Some(name)),
+                None => self.compute_table_name(model, depth),
             },
+            // STI subclasses always use their superclass's table
+            Some(parent) => self.table_of_depth(parent, depth + 1),
             None => self.compute_table_name(model, depth),
         }
     }
 
-    /// `compute_table_name` for a base class: a class nested in a (non-abstract) model gets that model's
-    /// singular table name as a prefix.
+    /// `compute_table_name` for a base class. A class whose module parent (from its name, as
+    /// `module_parent` in Rails) is a non-abstract model gets that model's singular table name as a prefix.
     fn compute_table_name(
         &self,
         model: &Model,
         depth: usize,
     ) -> Result<Option<String>, UnreadableTableName> {
         let own = pluralize(&underscore(demodulize(&model.class_name)));
-        let enclosing = model
-            .enclosing_class
-            .as_deref()
-            .and_then(|name| self.models.iter().find(|m| m.class_name == name))
-            .filter(|parent| !parent.is_abstract && parent.superclass.is_some());
-        match enclosing {
+        let parent = model
+            .class_name
+            .rsplit_once("::")
+            .and_then(|(parent, _)| self.by_name(parent))
+            .filter(|parent| !parent.is_abstract && self.is_record(parent));
+        match parent {
             Some(parent) => match self.table_of_depth(parent, depth + 1)? {
                 Some(table) => Ok(Some(format!("{}_{own}", singularize(&table)))),
                 None => Ok(Some(own)),
@@ -239,11 +285,52 @@ impl Models {
     }
 }
 
+/// Merges a reopened class into its earlier definition, applying the later settings on top.
+fn reopen(existing: &mut Model, later: Model) {
+    if existing.superclass.is_none() {
+        existing.superclass = later.superclass;
+    }
+    if later.table_name != TableName::Inferred {
+        existing.table_name = later.table_name;
+    }
+    existing.is_abstract |= later.is_abstract;
+    existing.ignored_columns = combine(
+        std::mem::replace(&mut existing.ignored_columns, Setting::Inherit),
+        later.ignored_columns,
+    );
+    existing.only_columns = combine(
+        std::mem::replace(&mut existing.only_columns, Setting::Inherit),
+        later.only_columns,
+    );
+}
+
+/// The setting after `earlier` and then `later` are applied.
+fn combine(earlier: Setting, later: Setting) -> Setting {
+    match (earlier, later) {
+        (earlier, Setting::Inherit) => earlier,
+        (_, Setting::Set(columns)) => Setting::Set(columns),
+        (Setting::Unreadable, _) | (_, Setting::Unreadable) => Setting::Unreadable,
+        (Setting::Inherit, Setting::Add(added)) => Setting::Add(added),
+        (Setting::Set(mut current), Setting::Add(added)) => {
+            current.extend(added);
+            Setting::Set(current)
+        }
+        (Setting::Add(mut current), Setting::Add(added)) => {
+            current.extend(added);
+            Setting::Add(current)
+        }
+    }
+}
+
 /// `ignored_columns` or `only_columns` as a whole word, so that `ignored_columns_report` doesn't count.
 static SETTING_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(ignored_columns|only_columns)\b").expect("valid regex"));
+/// An assignment to `self.table_name` (not `==`).
+static TABLE_NAME_WRITE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bself\.table_name\s*=([^=~]|$)").expect("valid regex"));
+/// A `table_name` method, including one in `class << self`.
 static TABLE_NAME_METHOD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bdef\s+self\.table_name\b").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"\bdef\s+(self\.)?table_name\b").expect("valid regex"));
 
 struct FileReader<'a> {
     path: &'a str,
@@ -253,12 +340,17 @@ struct FileReader<'a> {
 }
 
 impl FileReader<'_> {
-    fn collect(&mut self, node: &Node<'_>, namespace: &[String], enclosing_class: Option<&str>) {
+    fn collect(&mut self, node: &Node<'_>, namespace: &[String]) {
         if let Some(module) = node.as_module_node() {
             let mut inner = namespace.to_vec();
-            inner.push(constant_name(&module.constant_path()));
+            inner.extend(
+                constant_name(&module.constant_path())
+                    .trim_start_matches("::")
+                    .split("::")
+                    .map(String::from),
+            );
             for statement in body_statements(module.body()) {
-                self.collect(&statement, &inner, None);
+                self.collect(&statement, &inner);
             }
             return;
         }
@@ -285,16 +377,15 @@ impl FileReader<'_> {
             class_name: class_name.clone(),
             superclass,
             namespace: namespace.to_vec(),
-            enclosing_class: enclosing_class.map(String::from),
             table_name: TableName::Inferred,
             ignored_columns: Setting::Inherit,
             only_columns: Setting::Inherit,
             is_abstract: false,
             line: line_of(node),
         };
-        let mut recognized = 0;
+        let mut recognized = Recognized::default();
         for statement in &statements {
-            recognized += read_class_statement(statement, &mut model);
+            read_class_statement(statement, &mut model, &mut recognized);
         }
 
         // Text of the class body outside nested classes and modules
@@ -314,28 +405,45 @@ impl FileReader<'_> {
             }
         }
         let body = String::from_utf8_lossy(&body);
-        // A use of ignored_columns / only_columns that isn't one of the forms read above
-        if SETTING_WORD.find_iter(&body).count() > recognized {
+        // A use of ignored_columns / only_columns / table_name= that isn't one of the forms read above
+        // (inside a condition, a method, or built dynamically)
+        if SETTING_WORD.find_iter(&body).count() > recognized.settings {
             model.ignored_columns = Setting::Unreadable;
         }
-        if TABLE_NAME_METHOD.is_match(&body) {
+        if TABLE_NAME_WRITE.find_iter(&body).count() > recognized.table_names
+            || TABLE_NAME_METHOD.is_match(&body)
+        {
             model.table_name = TableName::Unreadable;
         }
 
-        // Only classes with a superclass can be models
-        if model.superclass.is_some() || model.is_abstract {
-            self.models.push(model);
-        }
+        // A class without a superclass may be a reopened model, so it is kept to be merged
+        self.models.push(model);
         let inner: Vec<String> = class_name.split("::").map(String::from).collect();
         for statement in &statements {
-            self.collect(statement, &inner, Some(&class_name));
+            self.collect(statement, &inner);
         }
     }
 }
 
-/// Reads `self.table_name = ...`, `self.abstract_class = true`, `self.ignored_columns = / += [...]`
-/// and `self.only_columns = / += [...]`. Returns how many uses of ignored_columns / only_columns it read.
-fn read_class_statement(statement: &Node<'_>, model: &mut Model) -> usize {
+/// How many uses of each setting `read_class_statement` could read.
+#[derive(Default)]
+struct Recognized {
+    settings: usize,
+    table_names: usize,
+}
+
+/// Reads `self.table_name = ...`, `self.abstract_class = true`, `primary_abstract_class`,
+/// `self.ignored_columns = / += [...]` and `self.only_columns = / += [...]`.
+fn read_class_statement(statement: &Node<'_>, model: &mut Model, recognized: &mut Recognized) {
+    if let Some(call) = statement.as_call_node()
+        && call.name().as_slice() == b"primary_abstract_class"
+        && call
+            .receiver()
+            .is_none_or(|receiver| receiver.as_self_node().is_some())
+    {
+        model.is_abstract = true;
+        return;
+    }
     if let Some(call) = statement.as_call_node()
         && call
             .receiver()
@@ -345,6 +453,7 @@ fn read_class_statement(statement: &Node<'_>, model: &mut Model) -> usize {
         let value = arguments.first();
         match call.name().as_slice() {
             b"table_name=" => {
+                recognized.table_names += 1;
                 model.table_name = match value.and_then(string_literal) {
                     Some(name) => TableName::Explicit(name),
                     None => TableName::Unreadable,
@@ -354,6 +463,7 @@ fn read_class_statement(statement: &Node<'_>, model: &mut Model) -> usize {
                 model.is_abstract = value.map(source_text).as_deref() == Some("true");
             }
             b"ignored_columns=" | b"only_columns=" => {
+                recognized.settings += 1;
                 let setting = match value.and_then(columns_of) {
                     Some(columns) => Setting::Set(columns),
                     None => Setting::Unreadable,
@@ -363,10 +473,10 @@ fn read_class_statement(statement: &Node<'_>, model: &mut Model) -> usize {
                 } else {
                     model.only_columns = setting;
                 }
-                return 1;
             }
             _ => {}
         }
+        return;
     }
     // self.ignored_columns += [...]
     if let Some(write) = statement.as_call_operator_write_node()
@@ -378,26 +488,15 @@ fn read_class_statement(statement: &Node<'_>, model: &mut Model) -> usize {
         let field = match write.read_name().as_slice() {
             b"ignored_columns" => &mut model.ignored_columns,
             b"only_columns" => &mut model.only_columns,
-            _ => return 0,
+            _ => return,
         };
-        *field = match (
-            std::mem::replace(field, Setting::Inherit),
-            columns_of(&write.value()),
-        ) {
-            (Setting::Inherit, Some(added)) => Setting::Add(added),
-            (Setting::Set(mut current), Some(added)) => {
-                current.extend(added);
-                Setting::Set(current)
-            }
-            (Setting::Add(mut current), Some(added)) => {
-                current.extend(added);
-                Setting::Add(current)
-            }
-            _ => Setting::Unreadable,
+        recognized.settings += 1;
+        let added = match columns_of(&write.value()) {
+            Some(columns) => Setting::Add(columns),
+            None => Setting::Unreadable,
         };
-        return 1;
+        *field = combine(std::mem::replace(field, Setting::Inherit), added);
     }
-    0
 }
 
 /// `x` for `(x)`, as in `self.ignored_columns=(["a"])`.
@@ -486,7 +585,11 @@ pub fn ignored_status(
             model: format!("{path} (it isn't valid Ruby)"),
         });
     }
-    for model in &base.models {
+    for model in base
+        .models
+        .iter()
+        .filter(|m| !m.is_abstract && base.is_record(m))
+    {
         let label = format!("{} ({}:{})", model.class_name, model.path, model.line);
         match base.table_of(model) {
             Err(UnreadableTableName) => consider(IgnoredStatus::Unreadable {
@@ -550,6 +653,7 @@ mod tests {
         models
             .models
             .iter()
+            .filter(|m| models.is_record(m))
             .map(|m| (m.class_name.clone(), models.table_of(m).ok().flatten()))
             .collect()
     }
@@ -813,5 +917,65 @@ end
             ),
             IgnoredStatus::Unreadable { .. }
         ));
+    }
+
+    /// Checked against ActiveRecord 8.1.4.1 (`reset_table_name`, `compute_table_name`, `base_class`).
+    #[test]
+    fn follows_rails_for_abstract_classes_reopening_and_namespaces() {
+        let table = |source: &str, class_name: &str| {
+            let models = models(&[("app/models/x.rb", source)]);
+            let model = models
+                .models
+                .iter()
+                .find(|m| m.class_name == class_name)
+                .unwrap();
+            models.table_of(model)
+        };
+        // The Rails 7+ default ApplicationRecord
+        let primary = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\nclass User < ApplicationRecord; end\n";
+        assert_eq!(table(primary, "User"), Ok(Some("users".into())));
+        // table_name is inherited through several abstract classes
+        let chain = "class Legacy < ApplicationRecord\n  self.abstract_class = true\n  self.table_name = \"accounts\"\nend\nclass LegacyBase < Legacy\n  self.abstract_class = true\nend\nclass Account2 < LegacyBase; end\n";
+        assert_eq!(table(chain, "Account2"), Ok(Some("accounts".into())));
+        // ...and an unreadable one stays unreadable
+        let dynamic = "class Legacy < ApplicationRecord\n  self.abstract_class = true\n  self.table_name = \"#{PREFIX}accounts\"\nend\nclass Foo < Legacy; end\n";
+        assert_eq!(table(dynamic, "Foo"), Err(UnreadableTableName));
+        // A reopened class without a superclass is merged
+        let reopened = "class User < ApplicationRecord\nend\nclass User\n  self.table_name = \"accounts\"\nend\n";
+        assert_eq!(table(reopened, "User"), Ok(Some("accounts".into())));
+        // The compact form gets the same prefix as lexical nesting
+        let compact =
+            "class User < ApplicationRecord; end\nclass User::Profile < ApplicationRecord; end\n";
+        assert_eq!(
+            table(compact, "User::Profile"),
+            Ok(Some("user_profiles".into()))
+        );
+        // ...but only when the parent is a model
+        let service =
+            "class Importer < BaseService\n  class Profile < ApplicationRecord; end\nend\n";
+        assert_eq!(
+            table(service, "Importer::Profile"),
+            Ok(Some("profiles".into()))
+        );
+        // `class User < User` inside a module refers to ::User
+        let admin = "class User < ApplicationRecord\n  self.table_name = \"accounts\"\nend\nmodule Admin\n  class User < User; end\nend\n";
+        assert_eq!(table(admin, "Admin::User"), Ok(Some("accounts".into())));
+        // Table names set in ways that can't be read
+        for source in [
+            "class Foo < ApplicationRecord\n  self.table_name = \"accounts\" if production?\nend\n",
+            "class Foo < ApplicationRecord\n  class << self\n    def table_name = \"accounts\"\n  end\nend\n",
+        ] {
+            assert_eq!(table(source, "Foo"), Err(UnreadableTableName), "{source}");
+        }
+    }
+
+    #[test]
+    fn reopened_classes_merge_ignored_columns() {
+        let source = "class User < ApplicationRecord\nend\nclass User\n  self.ignored_columns = [\"nickname\"]\nend\n";
+        assert_eq!(ignored(source, "User"), columns(&["nickname"]));
+        assert_eq!(
+            status(&[("app/models/user.rb", source)], &[]),
+            IgnoredStatus::Deployed
+        );
     }
 }

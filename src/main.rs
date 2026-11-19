@@ -261,7 +261,7 @@ fn read_base_models(repo: &Repo, commit: &str, models_dir: &str) -> Result<Model
 
 /// Reads the models under `models_dir` in the working tree.
 fn read_head_models(root: &Path, models_dir: &str) -> Result<Models> {
-    let mut models = Models::default();
+    let mut files = Vec::new();
     let mut directories = vec![root.join(models_dir)];
     while let Some(directory) = directories.pop() {
         let Ok(entries) = std::fs::read_dir(&directory) else {
@@ -277,11 +277,17 @@ fn read_head_models(root: &Path, models_dir: &str) -> Result<Models> {
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy())
                     .collect();
-                let source = std::fs::read(&path)
-                    .with_context(|| format!("cannot read {}", path.display()))?;
-                models.add_file(&relative.join("/"), &source);
+                files.push((relative.join("/"), path));
             }
         }
+    }
+    // Sorted like `git ls-tree`, so that reopened classes are merged in the same order on both sides
+    files.sort();
+    let mut models = Models::default();
+    for (relative, path) in files {
+        let source =
+            std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        models.add_file(&relative, &source);
     }
     Ok(models)
 }

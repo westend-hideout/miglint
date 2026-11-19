@@ -252,7 +252,12 @@ fn check_one(
                 ),
             )]
         }
-        Operation::ChangeColumn { table, before, after } => check_change_column(table, before, after, finding),
+        Operation::ChangeColumn {
+            table,
+            before,
+            after,
+            table_charset,
+        } => check_change_column(table, before, after, table_charset.as_deref(), finding),
         Operation::AddIndex { table, index } => {
             let mut help = String::new();
             if matches!(index.option("type"), Some("fulltext" | "spatial")) {
@@ -406,6 +411,7 @@ fn check_change_column(
     table: &str,
     before: &Column,
     after: &Column,
+    table_charset: Option<&str>,
     finding: impl Fn(&'static str, Severity, String, String) -> Finding,
 ) -> Vec<Finding> {
     let column = format!("{table}.{}", after.name);
@@ -422,7 +428,7 @@ fn check_change_column(
             format!("shrinking {column} ({description})"),
             shrink_help.to_string(),
         ));
-    } else if before.sql_type != after.sql_type && !widens_in_place(before, after) {
+    } else if before.sql_type != after.sql_type && !widens_in_place(before, after, table_charset) {
         findings.push(finding(
             "change-column-type",
             Severity::Warning,
@@ -431,7 +437,7 @@ fn check_change_column(
                 before.sql_type, after.sql_type
             ),
             "In MySQL, changing a column type copies the table and blocks writes while it runs.\n\
-             (Only widening a VARCHAR whose length stays on the same side of 255 bytes is done in place.)\n\
+             (Only widening a VARCHAR or VARBINARY whose byte length stays on the same side of 255 bytes is done in place.)\n\
              Check the table size, and make sure no data gets truncated or fails to convert."
                 .to_string(),
         ));
@@ -559,10 +565,13 @@ fn narrowing(before: &Column, after: &Column) -> Option<String> {
     {
         return Some(format!("{} -> {}", before.sql_type, after.sql_type));
     }
+    // The schema reader writes defaults explicitly or drops them (see `normalize_precision`)
     let number = |column: &Column, key: &str| -> Option<u64> {
-        match column.option(key)? {
-            "nil" => Some(0),
-            value => value.parse().ok(),
+        match (column.option(key), column.sql_type.as_str(), key) {
+            (Some(value), _, _) => value.parse().ok(),
+            (None, "datetime", "precision") => Some(6),
+            (None, "time", "precision") => Some(0),
+            _ => None,
         }
     };
     if before.sql_type == "decimal" && after.sql_type == "decimal" {
@@ -591,25 +600,34 @@ fn narrowing(before: &Column, after: &Column) -> Option<String> {
     None
 }
 
-/// Widening a VARCHAR is done in place (INPLACE, LOCK=NONE) only while its maximum byte length stays
-/// on the same side of 255 bytes, because the length prefix grows from 1 to 2 bytes there.
-/// The column's charset is used if given; otherwise utf8mb4 (4 bytes per character) is assumed.
-fn widens_in_place(before: &Column, after: &Column) -> bool {
-    let (Some((Family::Character, old)), Some((Family::Character, new))) =
+/// Widening a VARCHAR or VARBINARY is done in place (INPLACE, LOCK=NONE) only while its maximum byte length
+/// stays on the same side of 255 bytes, because the length prefix grows from 1 to 2 bytes there.
+/// The charset comes from the column (`charset:` or `collation:`), else the table; with neither,
+/// utf8mb4 is assumed. An unknown charset is treated as not in place, so the change is reported.
+fn widens_in_place(before: &Column, after: &Column, table_charset: Option<&str>) -> bool {
+    let (Some((old_family, old)), Some((new_family, new))) =
         (capacity(&before.sql_type), capacity(&after.sql_type))
     else {
         return false;
     };
-    if !before.sql_type.starts_with("varchar(")
-        || !after.sql_type.starts_with("varchar(")
-        || new < old
-    {
+    let varchar = before.sql_type.starts_with("varchar(") && after.sql_type.starts_with("varchar(");
+    let varbinary =
+        before.sql_type.starts_with("varbinary(") && after.sql_type.starts_with("varbinary(");
+    if old_family != new_family || !(varchar || varbinary) || new < old {
         return false;
     }
-    let bytes_per_char = match after.option("charset") {
-        Some("latin1" | "ascii" | "binary") => 1,
-        Some("utf8mb3" | "utf8") => 3,
-        _ => 4,
+    let bytes_per_char = if varbinary {
+        1
+    } else {
+        let charset = crate::diff::charset_of(after.option("charset"), after.option("collation"))
+            .or_else(|| table_charset.map(String::from));
+        match charset.as_deref() {
+            None | Some("utf8mb4" | "utf16" | "utf16le" | "utf32") => 4,
+            Some("utf8mb3" | "utf8") => 3,
+            Some("ucs2") => 2,
+            Some("latin1" | "ascii" | "binary" | "latin2" | "cp1250" | "cp1251") => 1,
+            Some(_) => return false,
+        }
     };
     (old * bytes_per_char <= 255) == (new * bytes_per_char <= 255)
 }
@@ -758,6 +776,11 @@ end"#,
                 r#"t.virtual "v", type: :string, as: "a""#,
                 r#"t.virtual "v", type: :integer, as: "a""#,
             ),
+            // Expressions are compared as written, so MySQL's rewrite is reported too
+            (
+                r#"t.virtual "v", type: :integer, as: "a + 1""#,
+                r#"t.virtual "v", type: :integer, as: "(`a` + 1)""#,
+            ),
         ] {
             assert_eq!(
                 check_sources(&users(before), &users(after)),
@@ -773,11 +796,6 @@ end"#,
             ),
             (r#"t.string "s""#, r#"t.string "s", comment: "x""#),
             (r#"t.integer "n", null: false"#, r#"t.integer "n""#),
-            // MySQL rewrites the expression of a generated column
-            (
-                r#"t.virtual "v", type: :integer, as: "a + 1""#,
-                r#"t.virtual "v", type: :integer, as: "(`a` + 1)""#,
-            ),
         ] {
             assert_eq!(
                 check_sources(&users(before), &users(after)),
@@ -1031,6 +1049,108 @@ t.string "bio""#
         assert_eq!(
             check_sources("", "require \"other\""),
             [("unknown-change", Severity::Unknown)]
+        );
+    }
+
+    /// Verified on MySQL 8.0.46 with ALGORITHM=INPLACE, LOCK=NONE.
+    #[test]
+    fn varchar_widening_uses_the_charset_of_the_column_or_table() {
+        let table = |charset: &str, column: &str| {
+            format!("create_table \"users\"{charset} do |t|\n{column}\nend\n")
+        };
+        let latin1 = r#", charset: "latin1""#;
+        // 100 -> 300 bytes crosses 255 in latin1: the table is copied
+        assert_eq!(
+            check_sources(
+                &table(latin1, r#"t.string "s", limit: 100"#),
+                &table(latin1, r#"t.string "s", limit: 300"#)
+            ),
+            [("change-column-type", Severity::Warning)]
+        );
+        // 50 -> 100 bytes stays under 255 in latin1: done in place
+        assert_eq!(
+            check_sources(
+                &table(latin1, r#"t.string "s", limit: 50"#),
+                &table(latin1, r#"t.string "s", limit: 100"#)
+            ),
+            []
+        );
+        // A column collation gives the charset too
+        assert_eq!(
+            check_sources(
+                &table(
+                    "",
+                    r#"t.string "s", limit: 100, collation: "latin1_swedish_ci""#
+                ),
+                &table(
+                    "",
+                    r#"t.string "s", limit: 300, collation: "latin1_swedish_ci""#
+                )
+            ),
+            [("change-column-type", Severity::Warning)]
+        );
+        let utf8mb3 = r#", charset: "utf8mb3""#;
+        assert_eq!(
+            check_sources(
+                &table(utf8mb3, r#"t.string "s", limit: 70"#),
+                &table(utf8mb3, r#"t.string "s", limit: 100"#)
+            ),
+            [("change-column-type", Severity::Warning)]
+        );
+        // VARBINARY follows the same rule with one byte per character
+        assert_eq!(
+            check_sources(
+                &table("", r#"t.binary "b", limit: 10"#),
+                &table("", r#"t.binary "b", limit: 20"#)
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn omitted_precision_is_the_default() {
+        for (before, after) in [
+            // MySQL's decimal is decimal(10,0), and the change truncates silently
+            (
+                r#"t.decimal "d", precision: 12, scale: 2"#,
+                r#"t.decimal "d""#,
+            ),
+            (r#"t.time "t", precision: 6"#, r#"t.time "t""#),
+            // ActiveRecord 7+ creates datetime with precision 6
+            (r#"t.datetime "at""#, r#"t.datetime "at", precision: nil"#),
+        ] {
+            assert_eq!(
+                check_sources(&users(before), &users(after)),
+                [("narrow-column", Severity::Error)],
+                "{before} -> {after}"
+            );
+        }
+        for (before, after) in [
+            (r#"t.datetime "at", precision: 6"#, r#"t.datetime "at""#),
+            (
+                r#"t.decimal "d""#,
+                r#"t.decimal "d", precision: 10, scale: 0"#,
+            ),
+        ] {
+            assert_eq!(
+                check_sources(&users(before), &users(after)),
+                [],
+                "{before} -> {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_foreign_key_or_check_with_the_same_key_is_reported() {
+        let before = users(r#"t.bigint "team_id""#);
+        let fk = "\nend\nadd_foreign_key \"users\", \"teams\"\nadd_foreign_key \"users\", \"teams\", name: \"fk_rails_0123456789\"\n";
+        let after = format!("create_table \"users\" do |t|\nt.bigint \"team_id\"{fk}");
+        assert_eq!(
+            check_sources(&before, &after),
+            [
+                ("add-foreign-key", Severity::Warning),
+                ("add-foreign-key", Severity::Warning)
+            ]
         );
     }
 }

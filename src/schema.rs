@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 
 use crate::inflector::{pluralize, singularize};
 use crate::ruby::{
-    block_statements, hash_entries, lambda_string, line_of, method_name, source_text,
-    split_arguments, string_list, string_value,
+    UNREADABLE_KEYWORD, block_statements, hash_entries, lambda_string, line_of, method_name,
+    source_text, split_arguments, string_list, string_value,
 };
 use crate::sql;
 
@@ -376,7 +376,7 @@ impl Reader<'_> {
     }
 
     fn read_create_table(&mut self, call: &CallNode<'_>) -> Option<()> {
-        let (positional, keywords) = split_arguments(call);
+        let (positional, keywords) = arguments(call)?;
         let name = string_value(positional.first()?)?;
         // Ridgepole rejects a table defined twice, so the second one can't be read
         if self.schema.tables.contains_key(&name) {
@@ -413,7 +413,7 @@ impl Reader<'_> {
         let call = node.as_call_node()?;
         call.receiver()?;
         let method = method_name(&call);
-        let (positional, keywords) = split_arguments(&call);
+        let (positional, keywords) = arguments(&call)?;
         let line = self.line(node);
 
         match method.as_str() {
@@ -459,7 +459,11 @@ impl Reader<'_> {
                     return None;
                 }
                 let name = string_value(&positional[0])?;
-                let type_name = string_value(&positional[1])?;
+                let mut type_name = string_value(&positional[1])?;
+                // Only Ridgepole's `t.blob` method switches to :binary; `t.column ..., :blob` is a plain blob
+                if type_name == "blob" {
+                    type_name = COLUMN_BLOB.to_string();
+                }
                 let column = column_from(&name, &type_name, &keywords, &["index"], line)?;
                 push_column(table, column, keywords.get("index"), line)?;
             }
@@ -489,7 +493,7 @@ impl Reader<'_> {
     }
 
     fn read_add_index(&mut self, call: &CallNode<'_>) -> Option<()> {
-        let (positional, keywords) = split_arguments(call);
+        let (positional, keywords) = arguments(call)?;
         if positional.len() != 2 {
             return None;
         }
@@ -503,7 +507,7 @@ impl Reader<'_> {
 
     /// `add_foreign_key "users", "teams", column: "team_id"`.
     fn read_add_foreign_key(&mut self, call: &CallNode<'_>) -> Option<()> {
-        let (positional, keywords) = split_arguments(call);
+        let (positional, keywords) = arguments(call)?;
         if positional.len() != 2 {
             return None;
         }
@@ -521,7 +525,7 @@ impl Reader<'_> {
 
     /// `add_check_constraint "users", "age >= 0", name: "age_check"`.
     fn read_add_check_constraint(&mut self, call: &CallNode<'_>) -> Option<()> {
-        let (positional, keywords) = split_arguments(call);
+        let (positional, keywords) = arguments(call)?;
         if positional.len() != 2 {
             return None;
         }
@@ -577,12 +581,12 @@ fn read_references(
         if let Some(polymorphic) = &polymorphic {
             let type_column = format!("{base}_type");
             let mut column = column_from(&type_column, "string", polymorphic, &[], line)?;
-            for key in ["null", "first", "after"] {
+            for key in ["first", "after"] {
                 if let Some(value) = keywords.get(key) {
                     column.options.insert(key.to_string(), option_value(value));
                 }
             }
-            normalize_null_and_default(&mut column.options);
+            typed_option(&mut column.options, "null", keywords.get("null"));
             table.columns.push(column);
             index_columns.insert(0, type_column);
         }
@@ -688,6 +692,12 @@ fn check_constraint_from(
     })
 }
 
+/// The arguments of a call, or `None` if a keyword argument can't be read (`**splat`, non-literal key).
+fn arguments<'pr>(call: &CallNode<'pr>) -> Option<(Vec<Node<'pr>>, BTreeMap<String, Node<'pr>>)> {
+    let (positional, keywords) = split_arguments(call);
+    (!keywords.contains_key(UNREADABLE_KEYWORD)).then_some((positional, keywords))
+}
+
 /// A keyword argument that must be a string or symbol literal: `Some(None)` if absent, `None` if unreadable.
 fn keyword_string(keywords: &BTreeMap<String, Node<'_>>, key: &str) -> Option<Option<String>> {
     match keywords.get(key) {
@@ -772,6 +782,9 @@ fn column_from(
     let mut skipped = skip.to_vec();
     skipped.push("renamed_from");
     let mut options = other_options(keywords, &skipped);
+    for key in ["null", "default", "stored"] {
+        typed_option(&mut options, key, keywords.get(key));
+    }
     let mut type_name = type_name.to_string();
     if let Some((_, base, defaults)) = ALIAS_TYPES.iter().find(|(alias, _, _)| *alias == type_name)
     {
@@ -783,7 +796,9 @@ fn column_from(
         }
     }
     // Ridgepole's `t.blob` defaults to limit 65535 and becomes :binary above 255 bytes
-    if type_name == "blob" {
+    if type_name == COLUMN_BLOB {
+        type_name = "blob".into();
+    } else if type_name == "blob" {
         let limit = options
             .entry("limit".into())
             .or_insert_with(|| "65535".into())
@@ -798,8 +813,8 @@ fn column_from(
     {
         options.insert("as".into(), sql::canonical(&expression));
     }
-    normalize_null_and_default(&mut options);
     let sql_type = sql_type(&type_name, &mut options);
+    normalize_precision(&sql_type, &mut options);
     Some(Column {
         name: name.to_string(),
         type_name,
@@ -811,16 +826,64 @@ fn column_from(
     })
 }
 
-/// `null: true`, `default: nil` and `stored: false` are the defaults, so they are dropped.
-fn normalize_null_and_default(options: &mut BTreeMap<String, String>) {
-    if options.get("stored").map(String::as_str) == Some("false") {
-        options.remove("stored");
+/// `t.column "x", :blob`, which (unlike Ridgepole's `t.blob`) stays a blob whatever its limit.
+const COLUMN_BLOB: &str = "blob (t.column)";
+
+/// Reads `null:`, `default:` and `stored:` by their Ruby value, not by their text:
+/// only `null: false` adds NOT NULL (`null: "false"` doesn't), only `default: nil` means no default,
+/// and `null: true` / `stored: false` are the defaults.
+fn typed_option(options: &mut BTreeMap<String, String>, key: &str, node: Option<&Node<'_>>) {
+    let Some(node) = node else {
+        return;
+    };
+    let is_false = node.as_false_node().is_some();
+    let is_true = node.as_true_node().is_some();
+    let is_nil = node.as_nil_node().is_some();
+    let dropped = match key {
+        "null" => is_true || is_nil,
+        "default" => is_nil,
+        "stored" => is_false || is_nil,
+        _ => false,
+    };
+    if dropped {
+        options.remove(key);
+    } else if key == "null" && is_false {
+        options.insert(key.into(), "false".into());
+    } else {
+        // Kept as source text, so `"false"` (a string) differs from `false`
+        options.insert(key.into(), source_text(node));
     }
-    if options.get("null").map(String::as_str) == Some("true") {
-        options.remove("null");
-    }
-    if options.get("default").map(String::as_str) == Some("nil") {
-        options.remove("default");
+}
+
+/// Writes precision and scale the same way whether they are given or left to the default:
+/// MySQL's `decimal` is `decimal(10,0)`, ActiveRecord 7+ creates `datetime` with precision 6
+/// (and dumps precision 0 as `precision: nil`), and `time` defaults to precision 0.
+fn normalize_precision(sql_type: &str, options: &mut BTreeMap<String, String>) {
+    let precision = options.get("precision").cloned();
+    match sql_type {
+        "decimal" => {
+            if precision.is_none() {
+                options.insert("precision".into(), "10".into());
+            }
+            if matches!(options.get("scale").map(String::as_str), None | Some("nil")) {
+                options.insert("scale".into(), "0".into());
+            }
+        }
+        "datetime" => match precision.as_deref() {
+            Some("6") => {
+                options.remove("precision");
+            }
+            Some("nil") => {
+                options.insert("precision".into(), "0".into());
+            }
+            _ => {}
+        },
+        "time" => {
+            if matches!(precision.as_deref(), Some("0" | "nil")) {
+                options.remove("precision");
+            }
+        }
+        _ => {}
     }
 }
 
@@ -876,8 +939,10 @@ fn sql_type(type_name: &str, options: &mut BTreeMap<String, String>) -> String {
         "text" => sized("text", options),
         "blob" => sized("blob", options),
         "binary" => match limit {
-            Some(limit @ 0..=0xfff) if size.is_none() => {
+            // As in ActiveRecord, a limit up to 4095 means varbinary even when size: is also given
+            Some(limit @ 0..=0xfff) => {
                 options.remove("limit");
+                options.remove("size");
                 Some(format!("varbinary({limit})"))
             }
             _ => sized("blob", options),
@@ -1277,5 +1342,76 @@ end
     fn rejects_invalid_ruby() {
         let error = parse("create_table \"users\" do |t|\n").unwrap_err();
         assert!(error.to_string().contains("not valid Ruby"), "{error}");
+    }
+
+    #[test]
+    fn statements_with_splats_or_computed_keys_are_unknown() {
+        let schema = parse(
+            r#"
+create_table "users" do |t|
+  t.string "a", **NN
+  t.string "b", KEY => false
+  t.string "c", **{ limit: 10 }
+end
+"#,
+        )
+        .unwrap();
+        assert_eq!(schema.unknowns.len(), 3, "{:?}", schema.unknowns);
+        assert!(schema.tables["users"].columns.is_empty());
+    }
+
+    #[test]
+    fn reads_null_and_default_by_their_ruby_value() {
+        let schema = parse(
+            r#"
+create_table "t" do |t|
+  t.string "a", null: false
+  t.string "b", null: "false"
+  t.string "c", null: true
+  t.string "d", default: nil
+  t.string "e", default: "nil"
+end
+"#,
+        )
+        .unwrap();
+        let t = &schema.tables["t"];
+        assert!(!t.column("a").unwrap().nullable());
+        // Rails adds NOT NULL only for `false`
+        assert!(t.column("b").unwrap().nullable());
+        assert!(t.column("c").unwrap().nullable());
+        assert_eq!(t.column("d").unwrap().option("default"), None);
+        assert_eq!(t.column("e").unwrap().option("default"), Some("\"nil\""));
+    }
+
+    #[test]
+    fn reads_binary_and_blob_like_activerecord() {
+        let schema = parse(
+            r#"
+create_table "t" do |t|
+  t.binary "a", limit: 16, size: :long
+  t.column "b", :blob, limit: 1000
+  t.blob "c", limit: 1000
+  t.decimal "d"
+  t.decimal "e", precision: 10, scale: 0
+  t.datetime "f", precision: 6
+  t.datetime "g"
+  t.datetime "h", precision: nil
+  t.time "i", precision: 0
+end
+"#,
+        )
+        .unwrap();
+        let t = &schema.tables["t"];
+        let column = |name: &str| t.column(name).unwrap();
+        // A limit up to 4095 wins over size:
+        assert_eq!(column("a").sql_type, "varbinary(16)");
+        // Only Ridgepole's t.blob switches to :binary
+        assert_eq!(column("b").sql_type, "blob");
+        assert_eq!(column("c").sql_type, "varbinary(1000)");
+        // Defaults are written the same way as explicit values
+        assert_eq!(column("d").options, column("e").options);
+        assert_eq!(column("f").options, column("g").options);
+        assert_eq!(column("h").option("precision"), Some("0"));
+        assert_eq!(column("i").option("precision"), None);
     }
 }

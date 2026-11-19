@@ -136,7 +136,9 @@ jobs:
 ## Limitations
 
 - Only schema files are read. Rails migration files (`db/migrate`) are not supported yet. Files that a Schemafile `require`s are read too
-- Whether widening a `varchar` copies the table depends on its byte length; without a `charset:` on the column, utf8mb4 is assumed
+- Whether widening a `varchar` copies the table depends on its byte length. The charset comes from the column's `charset:` or `collation:`, else the table's; with neither, utf8mb4 is assumed
+- Check constraint and generated column expressions are compared as written, ignoring only whitespace. MySQL rewrites expressions when it stores them, so a schema re-exported by Ridgepole can show them as changed; check those by eye
+- A `datetime` without `precision:` is read as precision 6, as ActiveRecord 7 and later create it
 - Rules don't take the database version or table size into account yet. For example, `add-index` is always a warning
 - Drift between the production database and the schema file is out of scope. Use `ridgepole --dry-run` for that
 
