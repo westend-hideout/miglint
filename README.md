@@ -29,9 +29,9 @@ miglint --base <ref>         # Compare against the merge base of <ref> and HEAD
 miglint --old a.rb b.rb      # Compare two files directly, without git
 ```
 
-If no path is given, miglint looks for `Schemafile`, `db/Schemafile`, then `db/schema.rb`.
+If no path is given, miglint looks for `Schemafile`, `db/Schemafile`, then `db/schema.rb`, in the current directory and then at the repository root.
 
-`--base` compares against the merge base with HEAD, not the ref itself, so changes merged into the base branch after you branched off aren't reported as reverts. If the schema file doesn't exist at the merge base, it is treated as an empty schema.
+`--base` compares against the merge base with HEAD, not the ref itself, so changes merged into the base branch after you branched off aren't reported as reverts. If the schema file doesn't exist at the merge base (for example because it was moved), it is treated as an empty schema and this is reported as undecidable, since nothing could be compared. A file that exists but can't be read from git (for example in a partial clone that can't fetch it) is an error (exit code 2).
 
 Example output:
 
@@ -81,18 +81,18 @@ miglint never silently passes what it can't parse: such statements are reported 
 
 ### Column removal and `ignored_columns`
 
-When a column is removed, miglint finds the models in `app/models` that use the table and checks their `ignored_columns` at the merge base.
+When a column is removed, miglint reads the models in `app/models` **at the merge base** (the code that is running) and checks the `ignored_columns` of every model that uses the table. A model deleted or moved on your branch is still checked, and a model that only exists on your branch isn't. `app/models` is looked up next to the schema file (`<app>/db/Schemafile` → `<app>/app/models`), so a Rails app in a subdirectory of a monorepo works.
 
 | State | Result |
 |---|---|
 | In `ignored_columns` at the merge base | Not reported |
 | Only added in this change | Error (deploy the `ignored_columns` change first) |
 | Not present | Error |
-| Built dynamically and can't be read | Error |
+| A model's `ignored_columns` or `table_name` is built dynamically, or a model file isn't valid Ruby | Error |
 | No model found, or comparing with `--old` | Error |
 
-- Supported forms: `self.ignored_columns = [...]` and `self.ignored_columns += [...]` (including `%w[]`, `%i[]`, and `.freeze`)
-- Models are matched by `self.table_name`, or by the table name inferred from the class name using common Rails conventions. If inference fails, add `self.table_name` to the model
+- Supported forms: `self.ignored_columns = [...]`, `self.ignored_columns += [...]` and `self.only_columns = [...]` (including `%w[]`, `%i[]`, and `.freeze`)
+- Table names follow Rails: `self.table_name`, the class name pluralized with ActiveSupport's rules, STI subclasses use their superclass's table, and classes nested in a model get its singular table name as a prefix. `ignored_columns` is inherited from the superclass (`=` replaces it, `+=` adds to it)
 - `abstract_class` models are skipped. If several models use the same table, all of them are checked
 - Not supported yet: `table_name_prefix`, and models outside `app/models` (engines, packs)
 
@@ -109,9 +109,9 @@ ignore:
 
 - `target` is shown on each result as `target to ignore`. It is `table.column` for columns, `table` for tables, `table.index_name` for indexes (columns joined by `,` if the index has no name), `table.foreign_key_name` for foreign keys (the column, or the referenced table, if there is no name), and `table.constraint_name` for check constraints (the expression if there is no name)
 - `reason` is required, so that reviewers can see why
-- Unknown rule IDs, unknown keys, and a missing `reason` are errors (exit code 2)
+- Unknown rule IDs, unknown keys, a missing `reason`, a value that isn't a string, and the same rule and target twice are errors (exit code 2)
 - `unknown-change` can't be ignored
-- Use `--config <FILE>` to read the config from another path
+- Use `--config <FILE>` to read the config from another path. A file given this way must exist
 
 ## GitHub Actions
 

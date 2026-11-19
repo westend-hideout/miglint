@@ -394,3 +394,114 @@ fn annotates_removed_columns_on_the_table_line_of_the_new_file() {
         out.stdout
     );
 }
+
+// ---- models and files are taken from the merge base ----
+
+#[test]
+fn checks_models_that_were_deleted_on_the_branch() {
+    let repo = TempRepo::new();
+    repo.write("db/Schemafile", USERS_WITH_NICKNAME);
+    repo.write("app/models/user.rb", USER_MODEL_IGNORING_NICKNAME);
+    repo.write(
+        "app/models/legacy_user.rb",
+        "class LegacyUser < ApplicationRecord\n  self.table_name = \"users\"\nend\n",
+    );
+    repo.commit_all("init");
+    repo.git(&["switch", "--quiet", "-c", "feature"]);
+    repo.git(&["rm", "--quiet", "app/models/legacy_user.rb"]);
+    repo.write("db/Schemafile", USERS_WITHOUT_NICKNAME);
+
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+
+    // The deployed LegacyUser still caches nickname
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains(
+            "\"nickname\" is not in ignored_columns of LegacyUser (app/models/legacy_user.rb:1)"
+        ),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn reads_models_of_a_rails_app_in_a_subdirectory() {
+    let repo = TempRepo::new();
+    repo.write("backend/db/Schemafile", USERS_WITH_NICKNAME);
+    repo.write("backend/app/models/user.rb", USER_MODEL_IGNORING_NICKNAME);
+    repo.commit_all("init");
+    repo.git(&["switch", "--quiet", "-c", "feature"]);
+    repo.write("backend/db/Schemafile", USERS_WITHOUT_NICKNAME);
+
+    let out = miglint_in(repo.path(), &["backend/db/Schemafile", "--base", "main"]);
+
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+}
+
+#[test]
+fn reports_a_schema_file_missing_at_the_merge_base() {
+    let repo = TempRepo::new();
+    repo.write("Schemafile", USERS_WITH_NICKNAME);
+    repo.commit_all("init");
+    repo.git(&["switch", "--quiet", "-c", "feature"]);
+    // Moved, and nickname removed at the same time
+    repo.git(&["rm", "--quiet", "Schemafile"]);
+    repo.write("db/Schemafile", USERS_WITHOUT_NICKNAME);
+
+    let out = miglint_in(repo.path(), &["db/Schemafile", "--base", "main"]);
+
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout
+            .contains("unknown[unknown-change]: db/Schemafile doesn't exist at main"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("Schemafile exists at main"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn reads_files_that_the_schemafile_requires() {
+    let repo = TempRepo::new();
+    repo.write("db/Schemafile", "require \"schemata/users\"\n");
+    repo.write("db/schemata/users.rb", USERS_WITH_NICKNAME);
+    repo.write("app/models/user.rb", USER_MODEL);
+    repo.commit_all("init");
+    repo.git(&["switch", "--quiet", "-c", "feature"]);
+    repo.write("db/schemata/users.rb", USERS_WITHOUT_NICKNAME);
+
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout
+            .contains("error[remove-column]: removing column users.nickname"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn finds_the_schema_from_a_subdirectory() {
+    let repo = repo_removing_nickname(USER_MODEL_IGNORING_NICKNAME, USER_MODEL_IGNORING_NICKNAME);
+
+    let out = miglint_in(&repo.path().join("app/models"), &["--base", "main"]);
+
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+}
+
+#[test]
+fn a_missing_config_given_explicitly_is_an_error() {
+    let out = miglint(&["--old", BEFORE, AFTER, "--config", "no/such/config.yml"]);
+
+    assert_eq!(out.code, Some(2), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("config file not found"),
+        "{}",
+        out.stderr
+    );
+}
