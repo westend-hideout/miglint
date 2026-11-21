@@ -14,11 +14,13 @@ Rails のスキーマ変更を、**DB に接続せずに**静的に検査する 
 
 ## インストール
 
-ビルド済みのパッケージはまだない。Rust でソースからビルドする。
+Rust(1.88 以降)で [crates.io](https://crates.io/crates/miglint) から入れる。ビルド済みのバイナリはまだない。
 
 ```sh
-cargo install --git https://github.com/westend-hideout/miglint
+cargo install miglint
 ```
+
+開発中の最新版を試すときは、GitHub から入れる: `cargo install --git https://github.com/westend-hideout/miglint`
 
 ## 使い方
 
@@ -147,7 +149,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # 分岐点を求めるため、履歴をすべて取る
-      # ここで miglint を入れる(「インストール」を参照)
+      - run: cargo install miglint --locked
       - run: miglint --base ${{ github.event.pull_request.base.sha }} --format github
 ```
 

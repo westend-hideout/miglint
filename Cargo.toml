@@ -9,6 +9,8 @@ repository = "https://github.com/westend-hideout/miglint"
 readme = "README.md"
 keywords = ["rails", "schema", "mysql", "lint", "ridgepole"]
 categories = ["command-line-utilities", "development-tools"]
+# Only what is needed to build and read about the crate (tests need git and MySQL, so they stay in the repository)
+include = ["src/**/*.rs", "README.md", "README.ja.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [dependencies]
 anyhow = "1.0.104"

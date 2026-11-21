@@ -14,11 +14,13 @@ miglint compares your schema file (`Schemafile` for [Ridgepole](https://github.c
 
 ## Installation
 
-Prebuilt packages are not available yet. Build from source with Rust:
+Install from [crates.io](https://crates.io/crates/miglint) with Rust (1.88 or later). Prebuilt binaries are not available yet.
 
 ```sh
-cargo install --git https://github.com/westend-hideout/miglint
+cargo install miglint
 ```
+
+To try the latest development version, install from GitHub instead: `cargo install --git https://github.com/westend-hideout/miglint`
 
 ## Usage
 
@@ -147,7 +149,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # full history is needed to find the merge base
-      # install miglint here (see Installation)
+      - run: cargo install miglint --locked
       - run: miglint --base ${{ github.event.pull_request.base.sha }} --format github
 ```
 
