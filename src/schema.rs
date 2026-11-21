@@ -476,7 +476,10 @@ impl Reader<'_> {
             | "remove_references"
             | "remove_timestamps"
             | "remove_foreign_key"
-            | "remove_check_constraint" => return None,
+            | "remove_check_constraint"
+            // Ridgepole adds these as constraints (PostgreSQL only), not as columns
+            | "unique_constraint"
+            | "exclusion_constraint" => return None,
             // Anything else is read as a column type call like `t.string "name"`
             type_name => {
                 if positional.is_empty() {
@@ -571,6 +574,12 @@ fn read_references(
         Some(node) => index_keywords(node)?,
     };
 
+    // `index:` in the polymorphic hash indexes the `_type` column. Ridgepole's `column` deletes it
+    // from the hash, which is shared by all names, so only the first name gets the index
+    let mut type_index = polymorphic
+        .as_ref()
+        .and_then(|polymorphic| polymorphic.get("index"));
+
     for argument in positional {
         let base = string_value(argument)?;
         let id_column = format!("{base}_id");
@@ -580,14 +589,14 @@ fn read_references(
         let mut index_columns = vec![id_column.clone()];
         if let Some(polymorphic) = &polymorphic {
             let type_column = format!("{base}_type");
-            let mut column = column_from(&type_column, "string", polymorphic, &[], line)?;
+            let mut column = column_from(&type_column, "string", polymorphic, &["index"], line)?;
             for key in ["first", "after"] {
                 if let Some(value) = keywords.get(key) {
                     column.options.insert(key.to_string(), option_value(value));
                 }
             }
             typed_option(&mut column.options, "null", keywords.get("null"));
-            table.columns.push(column);
+            push_column(table, column, type_index.take(), line)?;
             index_columns.insert(0, type_column);
         }
         if let Some(index) = &index {
@@ -1121,6 +1130,49 @@ end
             ]
         );
         assert!(schema.unknowns.is_empty(), "{:?}", schema.unknowns);
+    }
+
+    #[test]
+    fn reads_an_index_in_the_polymorphic_hash_like_ridgepole() {
+        let schema = parse(
+            r#"
+create_table "comments" do |t|
+  t.references "item", polymorphic: { index: true, limit: 50 }, index: false
+  t.references "a", "b", polymorphic: { index: { name: "idx_type" } }, index: false
+end
+"#,
+        )
+        .unwrap();
+        let comments = &schema.tables["comments"];
+        let item_type = comments.column("item_type").unwrap();
+        assert_eq!(item_type.sql_type, "varchar(50)");
+        assert_eq!(item_type.option("index"), None);
+        // Ridgepole's `column` deletes `index:` from the shared hash, so only the first name gets the index
+        let indexes: Vec<_> = comments.indexes.iter().map(Index::key).collect();
+        assert_eq!(indexes, ["item_type", "idx_type"]);
+        assert_eq!(comments.column("b_type").unwrap().option("index"), None);
+        assert!(schema.unknowns.is_empty(), "{:?}", schema.unknowns);
+    }
+
+    #[test]
+    fn unique_and_exclusion_constraints_are_not_columns() {
+        let schema = parse(
+            r#"
+create_table "users" do |t|
+  t.string "email"
+  t.unique_constraint "email"
+  t.exclusion_constraint "tsrange(starts_at, ends_at) WITH &&", using: :gist
+end
+"#,
+        )
+        .unwrap();
+        let names: Vec<_> = schema.tables["users"]
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["email"]);
+        assert_eq!(schema.unknowns.len(), 2, "{:?}", schema.unknowns);
     }
 
     #[test]
