@@ -425,6 +425,94 @@ fn checks_models_that_were_deleted_on_the_branch() {
 }
 
 #[test]
+fn reads_models_next_to_a_schema_deeper_in_db() {
+    let repo = TempRepo::new();
+    repo.write("backend/db/schemata/Schemafile", USERS_WITH_NICKNAME);
+    repo.write("backend/app/models/user.rb", USER_MODEL_IGNORING_NICKNAME);
+    repo.commit_all("init");
+    repo.git(&["switch", "--quiet", "-c", "feature"]);
+    repo.write("backend/db/schemata/Schemafile", USERS_WITHOUT_NICKNAME);
+
+    let out = miglint_in(
+        repo.path(),
+        &["backend/db/schemata/Schemafile", "--base", "main"],
+    );
+
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+}
+
+/// A repository whose app/models links to a file and to a directory in shared/, removing nickname on a branch.
+#[cfg(unix)]
+fn repo_with_linked_models(invoice: &str) -> TempRepo {
+    let repo = TempRepo::new();
+    repo.write("db/Schemafile", USERS_WITH_NICKNAME);
+    repo.write("shared/user.rb", USER_MODEL_IGNORING_NICKNAME);
+    repo.write("shared/billing/invoice.rb", invoice);
+    std::fs::create_dir_all(repo.path().join("app/models")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../shared/user.rb",
+        repo.path().join("app/models/user.rb"),
+    )
+    .unwrap();
+    // git stores a linked directory as a link, not as a tree
+    std::os::unix::fs::symlink(
+        "../../shared/billing",
+        repo.path().join("app/models/billing"),
+    )
+    .unwrap();
+    repo.commit_all("init");
+    repo.git(&["switch", "--quiet", "-c", "feature"]);
+    repo.write("db/Schemafile", USERS_WITHOUT_NICKNAME);
+    repo
+}
+
+#[cfg(unix)]
+#[test]
+fn follows_symbolic_links_in_app_models() {
+    let repo = repo_with_linked_models(
+        "class Invoice < ApplicationRecord\n  self.table_name = \"users\"\n  self.ignored_columns = [\"nickname\"]\nend\n",
+    );
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+
+    // The model in the linked directory is read too, so a missing ignored_columns there is found
+    let repo = repo_with_linked_models(
+        "class Invoice < ApplicationRecord\n  self.table_name = \"users\"\nend\n",
+    );
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains(
+            "\"nickname\" is not in ignored_columns of Invoice (app/models/billing/invoice.rb:1)"
+        ),
+        "{}",
+        out.stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_broken_symbolic_link_in_app_models_is_unreadable() {
+    let repo = TempRepo::new();
+    repo.write("db/Schemafile", USERS_WITH_NICKNAME);
+    repo.write("app/models/user.rb", USER_MODEL_IGNORING_NICKNAME);
+    std::os::unix::fs::symlink("../../missing.rb", repo.path().join("app/models/other.rb"))
+        .unwrap();
+    repo.commit_all("init");
+    repo.git(&["switch", "--quiet", "-c", "feature"]);
+    repo.write("db/Schemafile", USERS_WITHOUT_NICKNAME);
+
+    let out = miglint_in(repo.path(), &["--base", "main"]);
+
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains("Could not read app/models/other.rb"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
 fn reads_models_of_a_rails_app_in_a_subdirectory() {
     let repo = TempRepo::new();
     repo.write("backend/db/Schemafile", USERS_WITH_NICKNAME);

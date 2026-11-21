@@ -81,7 +81,7 @@ error[remove-column]: removing column users.nickname
 
 ### カラムの削除と `ignored_columns`
 
-カラムの削除を見つけたら、**分岐点の時点の**(=動いているコードの)`app/models` を読み、そのテーブルを使うすべてのモデルの `ignored_columns` を確かめる。ブランチで消したり移したりしたモデルも確かめ、ブランチで新しく作ったモデルは対象にしない。`app/models` はスキーマのファイルの隣で探す(`<app>/db/Schemafile` なら `<app>/app/models`)ので、モノレポの中の Rails アプリでも使える。
+カラムの削除を見つけたら、**分岐点の時点の**(=動いているコードの)`app/models` を読み、そのテーブルを使うすべてのモデルの `ignored_columns` を確かめる。ブランチで消したり移したりしたモデルも確かめ、ブランチで新しく作ったモデルは対象にしない。`app/models` は、スキーマのファイルがある `db/` の隣で探す(`<app>/db/Schemafile` や `<app>/db/schemata/Schemafile` なら `<app>/app/models`)ので、モノレポの中の Rails アプリでも使える。`app/models` の中のシンボリックリンクは、ファイルへのものもディレクトリへのものもたどる。
 
 | 状態 | 結果 |
 |---|---|
@@ -91,10 +91,11 @@ error[remove-column]: removing column users.nickname
 | モデルの `ignored_columns` や `table_name` を動的に組み立てていて読めない、モデルのファイルが Ruby として読めない | エラー |
 | モデルが見つからない、`--old` で比べている | エラー |
 
-- 読める書き方: `self.ignored_columns = [...]`、`self.ignored_columns += [...]`、`self.only_columns = [...]`(`%w[]`、`%i[]`、`.freeze` 付きも可)
-- テーブル名は Rails と同じに決める。`self.table_name`、ActiveSupport の規則で複数形にしたクラス名、STI の子クラスは親のテーブル、モデルの中に入れ子にしたクラスは親の単数形のテーブル名を前に付ける。`ignored_columns` は親から引き継ぐ(`=` は置き換え、`+=` は追加)
+- 読める書き方: `self.ignored_columns = [...]`、`self.ignored_columns += [...]`、`self.only_columns = [...]`(`%w[]`、`%i[]`、`.freeze` 付きも可)。クラスの本体に書いたものと、クラスが `include` する `app/models` の concern の `included do ... end` に書いたものを読む。メソッドの中で読むだけのものや、文字列やコメントの中の言葉は問題にしない
+- モデルは `class` で定義したクラスと、`Foo = Class.new(ApplicationRecord) do ... end` で作ったクラス
+- テーブル名は Rails と同じに決める。`self.table_name`、ActiveSupport の規則で複数形にしたクラス名(`self.pluralize_table_names = false` なら複数形にしない。子クラスにも引き継ぐ)、STI の子クラスは親のテーブル、モデルの中に入れ子にしたクラスは親の単数形のテーブル名を前に付ける。`ignored_columns` は親から引き継ぐ(`=` は置き換え、`+=` は追加)
 - `abstract_class` のクラスは対象外。同じテーブルを使うモデルが複数あれば、すべてで確かめる
-- まだ扱わないもの: `table_name_prefix`、`app/models` の外(engine や packs)のモデル
+- まだ扱わないもの: `table_name_prefix` / `table_name_suffix`、`config/` で設定した `pluralize_table_names`(`config.active_record.pluralize_table_names = false` など)、`app/models` の外(engine や packs)のモデル
 
 ## 設定
 
