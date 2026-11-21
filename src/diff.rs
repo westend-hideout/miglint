@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::schema::{CheckConstraint, Column, ForeignKey, Index, Schema, Table, Unknown};
+use crate::version::Version;
 
 /// Which file, old or new, a location points to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub enum Side {
 pub enum Operation {
     CreateTable {
         table: String,
+        /// The columns of the new table (to find things the database version doesn't support).
+        columns: Vec<Column>,
         line: usize,
     },
     DropTable {
@@ -41,6 +44,9 @@ pub enum Operation {
     AddColumn {
         table: String,
         column: Column,
+        /// Whether only added columns follow it in the new table. Otherwise it is inserted in the
+        /// middle (Ridgepole adds every column with `after:`; schema.rb shows the database's column order).
+        at_end: bool,
     },
     RemoveColumn {
         table: String,
@@ -112,7 +118,7 @@ impl Operation {
             | Self::DropTable { table, .. }
             | Self::ChangeTableOptions { table, .. } => Some(table.clone()),
             Self::RenameTable { from, .. } => Some(from.clone()),
-            Self::AddColumn { table, column } | Self::RemoveColumn { table, column, .. } => {
+            Self::AddColumn { table, column, .. } | Self::RemoveColumn { table, column, .. } => {
                 Some(format!("{table}.{}", column.name))
             }
             Self::RenameColumn { table, from, .. } => Some(format!("{table}.{from}")),
@@ -195,10 +201,16 @@ pub fn diff(old: &Schema, new: &Schema) -> Vec<Operation> {
         match old_table {
             Some(old_table) => {
                 matched_old.insert(old_table.name.as_str());
-                diff_table(old_table, new_table, &mut operations);
+                diff_table(
+                    old_table,
+                    new_table,
+                    (old.activerecord, new.activerecord),
+                    &mut operations,
+                );
             }
             None => operations.push(Operation::CreateTable {
                 table: name.clone(),
+                columns: new_table.columns.clone(),
                 line: new_table.line,
             }),
         }
@@ -217,7 +229,13 @@ pub fn diff(old: &Schema, new: &Schema) -> Vec<Operation> {
     operations
 }
 
-fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
+/// `activerecord` is the ActiveRecord version of the old and new files (for the index names Rails generates).
+fn diff_table(
+    old: &Table,
+    new: &Table,
+    activerecord: (Version, Version),
+    operations: &mut Vec<Operation>,
+) {
     let table = &new.name;
     let mut matched_old = BTreeSet::new();
 
@@ -230,7 +248,14 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
         });
     }
 
-    for new_column in &new.columns {
+    let in_old = |column: &Column| {
+        old.column(&column.name).is_some()
+            || column
+                .renamed_from
+                .as_ref()
+                .is_some_and(|from| old.column(from).is_some())
+    };
+    for (position, new_column) in new.columns.iter().enumerate() {
         let old_column = match old.column(&new_column.name) {
             Some(column) => Some(column),
             None => new_column
@@ -262,6 +287,7 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
             None => operations.push(Operation::AddColumn {
                 table: table.clone(),
                 column: new_column.clone(),
+                at_end: !new.columns[position + 1..].iter().any(in_old),
             }),
         }
     }
@@ -280,8 +306,8 @@ fn diff_table(old: &Table, new: &Table, operations: &mut Vec<Operation>) {
     let (added, removed) = diff_keyed(
         &old.indexes,
         &new.indexes,
-        |index| index.match_key(&[&old.name, &new.name]),
-        |index| index.match_key(&[&old.name, &new.name]),
+        |index| index.match_key(&[&old.name, &new.name], activerecord.0),
+        |index| index.match_key(&[&old.name, &new.name], activerecord.1),
         |a, b| a.columns == b.columns && a.unique == b.unique && a.options == b.options,
     );
     operations.extend(added.into_iter().map(|index| Operation::AddIndex {
@@ -435,8 +461,13 @@ mod tests {
                 Operation::ChangeTableOptions { table, .. } => {
                     format!("change_table_options {table}")
                 }
-                Operation::AddColumn { table, column } => {
-                    format!("add_column {table}.{}", column.name)
+                Operation::AddColumn {
+                    table,
+                    column,
+                    at_end,
+                } => {
+                    let position = if *at_end { "" } else { " (middle)" };
+                    format!("add_column {table}.{}{position}", column.name)
                 }
                 Operation::RemoveColumn { table, column, .. } => {
                     format!("remove_column {table}.{}", column.name)
@@ -506,6 +537,23 @@ end
                 "change_column users.name",
                 "add_column users.age",
                 "remove_column users.nickname"
+            ]
+        );
+    }
+
+    #[test]
+    fn tells_columns_added_at_the_end_from_ones_in_the_middle() {
+        let old = "create_table \"t\" do |t|\n  t.integer \"a\"\n  t.integer \"b\"\nend\n";
+        let new = "create_table \"t\" do |t|\n  t.integer \"x\"\n  t.integer \"a\"\n  t.integer \"y\"\n  t.integer \"b2\", renamed_from: \"b\"\n  t.integer \"z1\"\n  t.integer \"z2\"\nend\n";
+        let found = summarize(&diff_sources(old, new));
+        assert_eq!(
+            found,
+            [
+                "add_column t.x (middle)",
+                "add_column t.y (middle)",
+                "rename_column t.b -> b2",
+                "add_column t.z1",
+                "add_column t.z2",
             ]
         );
     }

@@ -23,6 +23,7 @@ use crate::ruby::{
     source_text, split_arguments, string_list, string_value,
 };
 use crate::sql;
+use crate::version::Version;
 
 /// The contents of one schema file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub struct Schema {
     pub tables: BTreeMap<String, Table>,
     /// Statements that couldn't be interpreted. They are diffed by their source text and reported as undecidable if changed.
     pub unknowns: Vec<Unknown>,
+    /// The ActiveRecord version the file is read with: schema.rb's `ActiveRecord::Schema[x.y]`, else the configured one.
+    pub activerecord: Version,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,12 +109,12 @@ impl Index {
     /// A name equal to the one Rails generates for one of `tables` and the columns is treated like no name,
     /// so that `t.references "team"` matches the named `t.index` that an export writes for it.
     /// Both the old and new table names are given, because a renamed table may keep its index names.
-    pub fn match_key(&self, tables: &[&str]) -> String {
+    pub fn match_key(&self, tables: &[&str], activerecord: Version) -> String {
         match &self.name {
             Some(name)
                 if !tables
                     .iter()
-                    .any(|table| *name == rails_index_name(table, &self.columns)) =>
+                    .any(|table| *name == rails_index_name(table, &self.columns, activerecord)) =>
             {
                 format!("name:{name}")
             }
@@ -124,11 +127,12 @@ impl Index {
     }
 }
 
-/// The index name Rails generates (`generate_index_name` in ActiveRecord 8.1).
-fn rails_index_name(table: &str, columns: &[String]) -> String {
+/// The index name Rails generates (`generate_index_name` in ActiveRecord 8.1). ActiveRecord 7.1 and later
+/// shorten a long name with a hash; 7.0 keeps it as is (and refuses to create an index with it).
+fn rails_index_name(table: &str, columns: &[String], activerecord: Version) -> String {
     const MAX_INDEX_NAME_SIZE: usize = 62;
     let name = format!("index_{table}_on_{}", columns.join("_and_"));
-    if name.len() <= MAX_INDEX_NAME_SIZE {
+    if name.len() <= MAX_INDEX_NAME_SIZE || !activerecord.at_least(7, 1, 0) {
         return name;
     }
     let hashed = format!("_{}", &sha256_hex(&name)[..10]);
@@ -242,15 +246,19 @@ pub struct Unknown {
 /// (as Ridgepole resolves it) and returns its contents, or `None` if there is no such file.
 pub type Loader<'a> = dyn Fn(&str) -> Result<Option<String>> + 'a;
 
-/// Parses the contents of a schema file. `require` statements are kept as unknowns.
+/// Parses the contents of a schema file with the newest ActiveRecord. `require` statements are kept as unknowns.
 pub fn parse(source: &str) -> Result<Schema> {
-    parse_with(source, &|_| Ok(None))
+    parse_with(source, &|_| Ok(None), Version::NEWEST)
 }
 
 /// Parses the contents of a schema file, reading files it `require`s with `load`.
-pub fn parse_with(source: &str, load: &Loader<'_>) -> Result<Schema> {
+/// `activerecord` is the configured version; schema.rb's `ActiveRecord::Schema[x.y]` takes precedence.
+pub fn parse_with(source: &str, load: &Loader<'_>, activerecord: Version) -> Result<Schema> {
     let mut reader = Reader {
-        schema: Schema::default(),
+        schema: Schema {
+            activerecord,
+            ..Schema::default()
+        },
         load,
         dir: String::new(),
         line_override: None,
@@ -296,6 +304,15 @@ impl Reader<'_> {
         self.line_override.unwrap_or_else(|| line_of(node))
     }
 
+    /// The precision of a `datetime` without `precision:`: 6 since ActiveRecord 7.0, 0 before.
+    fn datetime_precision(&self) -> &'static str {
+        if self.schema.activerecord.at_least(7, 0, 0) {
+            "6"
+        } else {
+            "0"
+        }
+    }
+
     fn unknown(&mut self, text: String, node: &Node<'_>) {
         let line = self.line(node);
         self.schema.unknowns.push(Unknown { text, line });
@@ -315,6 +332,9 @@ impl Reader<'_> {
             // `ActiveRecord::Schema[7.1].define(version: ...) do ... end` in schema.rb
             "define" => match block_statements(&call) {
                 Some(statements) => {
+                    if let Some(version) = call.receiver().as_ref().and_then(schema_rb_version) {
+                        self.schema.activerecord = version;
+                    }
                     for statement in statements {
                         self.read_top_level(&statement)?;
                     }
@@ -428,14 +448,22 @@ impl Reader<'_> {
                 // Ridgepole (and Rails migrations) default timestamps to NOT NULL
                 let explicit_null = keywords.contains_key("null");
                 for name in ["created_at", "updated_at"] {
-                    let mut column = column_from(name, "datetime", &keywords, &["index"], line)?;
+                    // Precision 6 by default since ActiveRecord 6.0, before plain datetime columns
+                    let mut column =
+                        column_from(name, "datetime", &keywords, &["index"], line, "6")?;
                     if !explicit_null {
                         column.options.insert("null".into(), "false".into());
                     }
                     push_column(table, column, keywords.get("index"), line)?;
                 }
             }
-            "references" | "belongs_to" => read_references(&positional, &keywords, table, line)?,
+            "references" | "belongs_to" => read_references(
+                &positional,
+                &keywords,
+                table,
+                line,
+                self.datetime_precision(),
+            )?,
             "foreign_key" => {
                 if positional.len() != 1 {
                     return None;
@@ -464,7 +492,14 @@ impl Reader<'_> {
                 if type_name == "blob" {
                     type_name = COLUMN_BLOB.to_string();
                 }
-                let column = column_from(&name, &type_name, &keywords, &["index"], line)?;
+                let column = column_from(
+                    &name,
+                    &type_name,
+                    &keywords,
+                    &["index"],
+                    line,
+                    self.datetime_precision(),
+                )?;
                 push_column(table, column, keywords.get("index"), line)?;
             }
             // Calls that aren't column types and aren't supported yet
@@ -487,7 +522,14 @@ impl Reader<'_> {
                 }
                 for argument in &positional {
                     let name = string_value(argument)?;
-                    let column = column_from(&name, type_name, &keywords, &["index"], line)?;
+                    let column = column_from(
+                        &name,
+                        type_name,
+                        &keywords,
+                        &["index"],
+                        line,
+                        self.datetime_precision(),
+                    )?;
                     push_column(table, column, keywords.get("index"), line)?;
                 }
             }
@@ -544,12 +586,36 @@ impl Reader<'_> {
     }
 }
 
+/// The ActiveRecord version that dumped a schema.rb, from the receiver of `define`:
+/// `ActiveRecord::Schema[7.1]` is 7.1, and `ActiveRecord::Schema` (without the brackets) is before 7.0.
+fn schema_rb_version(receiver: &Node<'_>) -> Option<Version> {
+    if let Some(index) = receiver.as_call_node()
+        && index.name().as_slice() == b"[]"
+        && source_text(&index.receiver()?).trim_start_matches("::") == "ActiveRecord::Schema"
+    {
+        let (positional, _) = split_arguments(&index);
+        let [argument] = positional.as_slice() else {
+            return None;
+        };
+        let text = source_text(argument);
+        let (major, minor) = text.split_once('.')?;
+        return Some(Version::new(
+            major.parse().ok()?,
+            minor.parse().ok()?,
+            u32::MAX,
+        ));
+    }
+    (source_text(receiver).trim_start_matches("::") == "ActiveRecord::Schema")
+        .then_some(Version::new(6, u32::MAX, u32::MAX))
+}
+
 /// `t.references "user", polymorphic: true, index: { unique: true }, foreign_key: true`, as Ridgepole 3.2 reads it.
 fn read_references(
     positional: &[Node<'_>],
     keywords: &BTreeMap<String, Node<'_>>,
     table: &mut Table,
     line: usize,
+    datetime_precision: &str,
 ) -> Option<()> {
     const HANDLED: [&str; 4] = ["polymorphic", "index", "type", "foreign_key"];
     if positional.is_empty() {
@@ -583,13 +649,25 @@ fn read_references(
     for argument in positional {
         let base = string_value(argument)?;
         let id_column = format!("{base}_id");
-        table
-            .columns
-            .push(column_from(&id_column, &id_type, keywords, &HANDLED, line)?);
+        table.columns.push(column_from(
+            &id_column,
+            &id_type,
+            keywords,
+            &HANDLED,
+            line,
+            datetime_precision,
+        )?);
         let mut index_columns = vec![id_column.clone()];
         if let Some(polymorphic) = &polymorphic {
             let type_column = format!("{base}_type");
-            let mut column = column_from(&type_column, "string", polymorphic, &["index"], line)?;
+            let mut column = column_from(
+                &type_column,
+                "string",
+                polymorphic,
+                &["index"],
+                line,
+                datetime_precision,
+            )?;
             for key in ["first", "after"] {
                 if let Some(value) = keywords.get(key) {
                     column.options.insert(key.to_string(), option_value(value));
@@ -774,6 +852,7 @@ const ALIAS_TYPES: &[AliasType] = &[
 ];
 
 /// Builds a column from its keyword arguments, except those in `skip`.
+/// `datetime_precision` is the precision of a `datetime` without `precision:`.
 /// `None` if a value it interprets can't be read.
 fn column_from(
     name: &str,
@@ -781,6 +860,7 @@ fn column_from(
     keywords: &BTreeMap<String, Node<'_>>,
     skip: &[&str],
     line: usize,
+    datetime_precision: &str,
 ) -> Option<Column> {
     let renamed_from = keyword_string(keywords, "renamed_from")?;
     let default_function = match keywords.get("default") {
@@ -823,7 +903,7 @@ fn column_from(
         options.insert("as".into(), sql::canonical(&expression));
     }
     let sql_type = sql_type(&type_name, &mut options);
-    normalize_precision(&sql_type, &mut options);
+    normalize_precision(&sql_type, &mut options, datetime_precision);
     Some(Column {
         name: name.to_string(),
         type_name,
@@ -866,9 +946,17 @@ fn typed_option(options: &mut BTreeMap<String, String>, key: &str, node: Option<
 
 /// Writes precision and scale the same way whether they are given or left to the default:
 /// MySQL's `decimal` is `decimal(10,0)`, ActiveRecord 7+ creates `datetime` with precision 6
-/// (and dumps precision 0 as `precision: nil`), and `time` defaults to precision 0.
-fn normalize_precision(sql_type: &str, options: &mut BTreeMap<String, String>) {
-    let precision = options.get("precision").cloned();
+/// (and dumps precision 0 as `precision: nil`) while earlier versions use `datetime_precision` 0,
+/// and `time` defaults to precision 0. A `datetime` with precision 6 is written without `precision`.
+fn normalize_precision(
+    sql_type: &str,
+    options: &mut BTreeMap<String, String>,
+    datetime_precision: &str,
+) {
+    let precision = options
+        .get("precision")
+        .cloned()
+        .or_else(|| (sql_type == "datetime").then(|| datetime_precision.to_string()));
     match sql_type {
         "decimal" => {
             if precision.is_none() {
@@ -885,7 +973,10 @@ fn normalize_precision(sql_type: &str, options: &mut BTreeMap<String, String>) {
             Some("nil") => {
                 options.insert("precision".into(), "0".into());
             }
-            _ => {}
+            Some(value) => {
+                options.insert("precision".into(), value.to_string());
+            }
+            None => {}
         },
         "time" => {
             if matches!(precision.as_deref(), Some("0" | "nil")) {
@@ -1310,18 +1401,65 @@ end
             options: BTreeMap::new(),
             line: 1,
         };
+        let newest = Version::NEWEST;
         assert_eq!(
-            index(Some("index_users_on_team_id"), &["team_id"]).match_key(&["users"]),
-            index(None, &["team_id"]).match_key(&["users"])
+            index(Some("index_users_on_team_id"), &["team_id"]).match_key(&["users"], newest),
+            index(None, &["team_id"]).match_key(&["users"], newest)
         );
-        // Rails 7.1+ shortens long names with a hash (checked against ActiveRecord 8.1.4.1)
+        // Rails 7.1+ shortens long names with a hash (checked against ActiveRecord 8.1.4.1);
+        // 7.0 keeps the long name (checked against ActiveRecord 7.0.8.7)
+        let columns = ["organization_id".into(), "billing_period_start".into()];
         assert_eq!(
-            rails_index_name(
-                "subscription_payments",
-                &["organization_id".into(), "billing_period_start".into()]
-            ),
+            rails_index_name("subscription_payments", &columns, newest),
             "idx_on_organization_id_billing_period_start_260c7619a5"
         );
+        assert_eq!(
+            rails_index_name("subscription_payments", &columns, Version::new(7, 1, 0)),
+            "idx_on_organization_id_billing_period_start_260c7619a5"
+        );
+        assert_eq!(
+            rails_index_name("subscription_payments", &columns, Version::new(7, 0, 8)),
+            "index_subscription_payments_on_organization_id_and_billing_period_start"
+        );
+    }
+
+    /// Checked against ActiveRecord 6.1.7.10 and 7.0.8.7 (`new_column_definition`, `timestamps`).
+    #[test]
+    fn reads_datetime_precision_by_the_activerecord_version() {
+        let body = "  create_table \"t\" do |t|\n    t.datetime \"a\"\n    t.datetime \"b\", precision: 6\n    t.timestamps\n  end\n";
+        let read = |header: &str, configured: Version| {
+            let schema =
+                parse_with(&format!("{header}\n{body}end\n"), &|_| Ok(None), configured).unwrap();
+            let t = &schema.tables["t"];
+            let precision = |name: &str| {
+                t.column(name)
+                    .unwrap()
+                    .option("precision")
+                    .map(String::from)
+            };
+            (
+                schema.activerecord,
+                precision("a"),
+                precision("b"),
+                precision("created_at"),
+            )
+        };
+        // schema.rb from ActiveRecord 6.x: a datetime without precision is datetime(0)
+        let (version, a, b, created_at) = read(
+            "ActiveRecord::Schema.define(version: 2020_01_01_000000) do",
+            Version::NEWEST,
+        );
+        assert!(!version.at_least(7, 0, 0));
+        assert_eq!(a.as_deref(), Some("0"));
+        assert_eq!(b, None);
+        assert_eq!(created_at, None);
+        // The version in schema.rb wins over the configured one
+        let (version, a, _, _) = read(
+            "ActiveRecord::Schema[7.1].define(version: 2026_01_01_000000) do",
+            Version::new(7, 0, 0),
+        );
+        assert!(version.at_least(7, 1, 0) && !version.at_least(7, 2, 0));
+        assert_eq!(a, None);
     }
 
     #[test]
@@ -1335,6 +1473,7 @@ end
         let schema = parse_with(
             "require \"schemata/users.schema\"\nadd_index \"users\", [\"name\"]\nrequire \"json\"\n",
             &load,
+            Version::NEWEST,
         )
         .unwrap();
         assert_eq!(schema.tables.keys().collect::<Vec<_>>(), ["posts", "users"]);

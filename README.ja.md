@@ -70,11 +70,12 @@ error[remove-column]: removing column users.nickname
 | `add-not-null` | warning | 既存のカラムに `null: false` を付ける |
 | `add-index` | warning | インデックスの追加 |
 | `wide-index` | warning | 列が 4 つ以上の非ユニークのインデックスの追加(性能がよくなることは少ない) |
+| `add-column-rebuild` | warning | MySQL がテーブルを作り直して足す列の追加。MySQL 8.0.12 より前はすべての列、8.0.29 より前は既存の列より前に入れる列(Ridgepole は列を `after:` 付きで足す)。書き込みは止まらないが、大きいテーブルでは時間がかかる。8.0.29 以降は報告しない |
 | `add-auto-increment-column` | warning | 自動採番の列の追加(`auto_increment: true`) |
 | `add-stored-generated-column` | warning | STORED の生成列の追加(`t.virtual ..., stored: true`) |
-| `add-expression-default-column` | warning | 式の既定値の列の追加(`default: -> { "(now())" }`)。括弧のない `-> { "CURRENT_TIMESTAMP(6)" }` は対象外 |
+| `add-expression-default-column` | warning | 式の既定値の列の追加(`default: -> { "(now())" }`)。括弧のない `-> { "CURRENT_TIMESTAMP(6)" }` は対象外。式の既定値を扱えない MySQL 8.0.13 より前では、どこで使っても(列の追加、既定値の変更、テーブルの作成)error |
 | `add-foreign-key` | warning | 外部キーの追加(`t.references ..., foreign_key: true`、`t.foreign_key`、`add_foreign_key`) |
-| `add-check-constraint` | warning | CHECK 制約の追加(`t.check_constraint`、`add_check_constraint`) |
+| `add-check-constraint` | warning | CHECK 制約の追加(`t.check_constraint`、`add_check_constraint`)。CHECK 制約を無視する MySQL 8.0.16 より前では報告しない |
 | `unknown-change` | 判定できない | miglint が読めない文が増えた・消えた。人の目で確かめる |
 
 読めないものを黙って通すことはせず、`unknown-change` として報告する。
@@ -97,16 +98,35 @@ error[remove-column]: removing column users.nickname
 - `abstract_class` のクラスは対象外。同じテーブルを使うモデルが複数あれば、すべてで確かめる
 - まだ扱わないもの: `table_name_prefix` / `table_name_suffix`、`config/` で設定した `pluralize_table_names`(`config.active_record.pluralize_table_names = false` など)、`app/models` の外(engine や packs)のモデル
 
+## 対象の版
+
+| | 版 |
+|---|---|
+| MySQL | 8.0、8.4、9.x |
+| ActiveRecord(Rails) | 7.0 以降 |
+| Ridgepole | 2.x、3.x |
+
+Ruby の版は関係しない(Ruby として実行せず、ファイルの構文だけを読むため)。
+
+版によって判定が変わるものがあるので、使っている版を `.miglint.yml` に書く([設定](#設定)を参照)。書かなければ、上の範囲で最も新しい版の振る舞いとみなす。
+
+- MySQL: INSTANT での列の追加(8.0.12 から。テーブルの途中に入れる列は 8.0.29 から)、式の既定値(8.0.13 から)、CHECK 制約(8.0.16 から)。規則ごとの MySQL の振る舞いは、これらの版の前後と、最新の 8.0、8.4、9.x の実物のサーバーで CI が確かめる(`tests/mysql.rs`)
+- ActiveRecord: `precision:` のない `datetime` は 7.0 から精度 6(それより前は 0)、長いインデックス名をハッシュで縮めるのは 7.1 から。schema.rb には書き出した版が残る(`ActiveRecord::Schema[7.1]`)ので、設定より優先する。版のない schema.rb(ActiveRecord 6.x のもの)は 6.x の `datetime` の精度で読む
+
 ## 設定
 
-承知の上で危険な操作をするときは、リポジトリの根の `.miglint.yml` に書いて結果を止める。
+使っている版と、承知の上で通す結果を、リポジトリの根の `.miglint.yml` に書く。
 
 ```yaml
+mysql_version: "8.0.30"
+activerecord_version: "7.1"
 ignore:
   - rule: remove-column
     target: users.nickname
     reason: 管理画面でしか使っておらず、デプロイ中のエラーを許容する
 ```
+
+- `mysql_version` と `activerecord_version` は引用符で囲んだ文字列で書く(YAML は `8.10` を数の 8.1 として読むため)。省いた部分はその系列の最新とみなす(`"8.0"` は 8.0 の最新)。対象より古い版はエラーになる
 
 - `target` は各結果に `target to ignore` として表示される。カラムなら `テーブル.カラム`、テーブルなら `テーブル`、インデックスなら `テーブル.インデックスの名前`(名前がなければカラムを `,` でつないだもの)、外部キーなら `テーブル.外部キーの名前`(名前がなければカラム、それもなければ参照先のテーブル)、CHECK 制約なら `テーブル.制約の名前`(名前がなければ式)
 - `reason` は必須。なぜ止めたかをレビューで見えるようにするため
@@ -139,8 +159,7 @@ jobs:
 - 読むのはスキーマのファイルだけ。Rails のマイグレーションのファイル(`db/migrate`)はまだ扱わない。Schemafile が `require` するファイルは読む
 - `varchar` を広げたときにテーブルのコピーになるかはバイト数で決まる。文字コードはカラムの `charset:` か `collation:`、なければテーブルのものを使い、どちらもなければ utf8mb4 とみなす
 - CHECK 制約と生成列の式は、空白の違いだけを無視して、書かれたとおりに比べる。MySQL は式を書き換えて保存するので、Ridgepole で export し直したスキーマでは変更として出ることがある。例えば MySQL 8.0 は `age >= 0` を ``(`age` >= 0)`` に、`upper(name)` を ``upper(`name`)`` に書き換え、miglint はそれぞれ `add-check-constraint` と `change-column` として報告する。これは意図した動き: 書き換えと本当の変更を見分けるには MySQL の文法をすべて扱う必要があり、見分け損なうと変更を見逃すため。人の目で確かめ、式が実際には変わっていなければ、`.miglint.yml` で無視する([設定](#設定)を参照)か、スキーマのファイルに MySQL が保存する形で書く
-- `precision:` のない `datetime` は、ActiveRecord 7 以降と同じく精度 6 として読む
-- 規則はまだ DB の版やテーブルの大きさを考えない。例えば `add-index` は常に警告になる
+- 規則はテーブルの大きさを考えない。例えば `add-index` は常に警告になる
 - 本番の DB とスキーマのファイルのずれは対象外。`ridgepole --dry-run` などを使う
 
 ## ライセンス

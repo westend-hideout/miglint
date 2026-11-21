@@ -1,6 +1,8 @@
 //! Reads the config file (`.miglint.yml`).
 //!
 //! ```yaml
+//! mysql_version: "8.0.30"
+//! activerecord_version: "7.1"
 //! ignore:
 //!   - rule: remove-column
 //!     target: users.nickname
@@ -15,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer};
 
 use crate::rules::{Finding, RULES};
+use crate::version::{MIN_ACTIVERECORD, MIN_MYSQL, Version, Versions};
 
 /// The config file name. Placed at the repository root.
 pub const FILE_NAME: &str = ".miglint.yml";
@@ -22,6 +25,12 @@ pub const FILE_NAME: &str = ".miglint.yml";
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// The MySQL version of the database, such as `"8.0.30"`. Without it, the newest behavior is assumed.
+    #[serde(default, deserialize_with = "optional_string")]
+    pub mysql_version: Option<String>,
+    /// The ActiveRecord (Rails) version, such as `"7.1"`. schema.rb's `ActiveRecord::Schema[x.y]` takes precedence.
+    #[serde(default, deserialize_with = "optional_string")]
+    pub activerecord_version: Option<String>,
     /// The results to ignore.
     #[serde(default)]
     pub ignore: Vec<Ignore>,
@@ -53,6 +62,11 @@ fn string_only<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::
     }
 }
 
+/// Like `string_only`, for an optional key. A version must be quoted: YAML reads `8.10` as the number 8.1.
+fn optional_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    string_only(deserializer).map(Some)
+}
+
 impl Config {
     /// Reads the config file. Without a file, returns the default (ignores nothing),
     /// unless the file was given explicitly (`required`), in which case a missing file is an error.
@@ -73,6 +87,7 @@ impl Config {
             return Ok(Self::default());
         }
         let config: Self = yaml_serde::from_str(source).context("cannot parse config")?;
+        config.versions()?;
         let mut seen = BTreeSet::new();
         for (index, entry) in config.ignore.iter().enumerate() {
             let position = format!("ignore entry #{}", index + 1);
@@ -103,6 +118,35 @@ impl Config {
             }
         }
         Ok(config)
+    }
+
+    /// The versions set in the config. Ones not set are the newest.
+    pub fn versions(&self) -> Result<Versions> {
+        let read = |key: &str,
+                    value: &Option<String>,
+                    min: Version,
+                    name: &str|
+         -> Result<Version> {
+            let Some(text) = value else {
+                return Ok(Version::NEWEST);
+            };
+            let version = Version::parse(text).with_context(|| key.to_string())?;
+            if version < min {
+                bail!(
+                    "{key}: {name} {version} is not supported (miglint supports {name} {min} and later)"
+                );
+            }
+            Ok(version)
+        };
+        Ok(Versions {
+            mysql: read("mysql_version", &self.mysql_version, MIN_MYSQL, "MySQL")?,
+            activerecord: read(
+                "activerecord_version",
+                &self.activerecord_version,
+                MIN_ACTIVERECORD,
+                "ActiveRecord",
+            )?,
+        })
     }
 
     /// Whether this finding is ignored.
@@ -146,6 +190,25 @@ mod tests {
         assert!(!config.ignores(&finding("remove-column", Some("users.name"))));
         assert!(!config.ignores(&finding("rename-column", Some("users.nickname"))));
         assert!(!config.ignores(&finding("unknown-change", None)));
+    }
+
+    #[test]
+    fn reads_versions() {
+        let config =
+            Config::parse("mysql_version: \"8.0.28\"\nactiverecord_version: \"7.1\"\n").unwrap();
+        let versions = config.versions().unwrap();
+        assert_eq!(versions.mysql, Version::new(8, 0, 28));
+        assert!(versions.activerecord.at_least(7, 1, 0));
+        assert_eq!(Config::default().versions().unwrap(), Versions::default());
+
+        let error = |source: &str| format!("{:#}", Config::parse(source).unwrap_err());
+        // Unquoted, YAML reads 8.10 as 8.1
+        assert!(error("mysql_version: 8.4\n").contains("expected a string"));
+        assert!(error("mysql_version: \"5.7.44\"\n").contains("MySQL 5.7.44 is not supported"));
+        assert!(
+            error("activerecord_version: \"6.1\"\n").contains("ActiveRecord 6.1 is not supported")
+        );
+        assert!(error("mysql_version: \"8.x\"\n").contains("invalid version"));
     }
 
     #[test]

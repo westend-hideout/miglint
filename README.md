@@ -70,11 +70,12 @@ error[remove-column]: removing column users.nickname
 | `add-not-null` | warning | Adding `null: false` to an existing column |
 | `add-index` | warning | Adding an index |
 | `wide-index` | warning | Adding a non-unique index with more than three columns (rarely improves performance) |
+| `add-column-rebuild` | warning | Adding a column that MySQL adds by rebuilding the table: any column before MySQL 8.0.12, and a column inserted before existing columns before 8.0.29 (Ridgepole adds columns with `after:`). Writes continue, but it takes time on a large table. Not reported on 8.0.29 and later |
 | `add-auto-increment-column` | warning | Adding an auto-increment column (`auto_increment: true`) |
 | `add-stored-generated-column` | warning | Adding a stored generated column (`t.virtual ..., stored: true`) |
-| `add-expression-default-column` | warning | Adding a column with an expression default (`default: -> { "(now())" }`). `-> { "CURRENT_TIMESTAMP(6)" }` without parentheses is fine |
+| `add-expression-default-column` | warning | Adding a column with an expression default (`default: -> { "(now())" }`). `-> { "CURRENT_TIMESTAMP(6)" }` without parentheses is fine. Before MySQL 8.0.13, which doesn't support expression defaults, any use of one (adding a column, setting a default, creating a table) is an error |
 | `add-foreign-key` | warning | Adding a foreign key (`t.references ..., foreign_key: true`, `t.foreign_key`, `add_foreign_key`) |
-| `add-check-constraint` | warning | Adding a check constraint (`t.check_constraint`, `add_check_constraint`) |
+| `add-check-constraint` | warning | Adding a check constraint (`t.check_constraint`, `add_check_constraint`). Not reported before MySQL 8.0.16, which ignores check constraints |
 | `unknown-change` | undecidable | A statement miglint can't parse was added or removed. Check it by eye |
 
 miglint never silently passes what it can't parse: such statements are reported as `unknown-change`.
@@ -97,16 +98,35 @@ When a column is removed, miglint reads the models in `app/models` **at the merg
 - `abstract_class` models are skipped. If several models use the same table, all of them are checked
 - Not supported yet: `table_name_prefix` / `table_name_suffix`, `pluralize_table_names` set in `config/` (e.g. `config.active_record.pluralize_table_names = false`), and models outside `app/models` (engines, packs)
 
+## Supported versions
+
+| | Versions |
+|---|---|
+| MySQL | 8.0, 8.4, 9.x |
+| ActiveRecord (Rails) | 7.0 and later |
+| Ridgepole | 2.x, 3.x |
+
+The Ruby version doesn't matter: miglint doesn't run Ruby, it only parses the files.
+
+Some judgments depend on the version, so set the versions you run in `.miglint.yml` (see [Configuration](#configuration)). Without them, miglint assumes the newest behavior in the range above.
+
+- MySQL: adding a column with INSTANT (8.0.12, and 8.0.29 for a column in the middle of the table), expression defaults (8.0.13), and check constraints (8.0.16). MySQL's behavior for each rule is checked in CI against real servers on both sides of each of these versions, the newest 8.0, 8.4 and 9.x (`tests/mysql.rs`)
+- ActiveRecord: a `datetime` without `precision:` is precision 6 from 7.0 (0 before), and long index names are shortened with a hash from 7.1. schema.rb records the version that dumped it (`ActiveRecord::Schema[7.1]`), which takes precedence over the config; a schema.rb without it (from ActiveRecord 6.x) is read with 6.x's `datetime` precision
+
 ## Configuration
 
-To accept a dangerous change on purpose, ignore the result in `.miglint.yml` at the repository root.
+Set the versions you run, and ignore results you accept on purpose, in `.miglint.yml` at the repository root.
 
 ```yaml
+mysql_version: "8.0.30"
+activerecord_version: "7.1"
 ignore:
   - rule: remove-column
     target: users.nickname
     reason: Only used in the admin panel; errors during deploy are acceptable
 ```
+
+- `mysql_version` and `activerecord_version` are quoted strings (YAML reads `8.10` as the number 8.1). A part left out means the newest of that series: `"8.0"` is the newest 8.0. A version older than the supported ones is an error
 
 - `target` is shown on each result as `target to ignore`. It is `table.column` for columns, `table` for tables, `table.index_name` for indexes (columns joined by `,` if the index has no name), `table.foreign_key_name` for foreign keys (the column, or the referenced table, if there is no name), and `table.constraint_name` for check constraints (the expression if there is no name)
 - `reason` is required, so that reviewers can see why
@@ -139,8 +159,7 @@ jobs:
 - Only schema files are read. Rails migration files (`db/migrate`) are not supported yet. Files that a Schemafile `require`s are read too
 - Whether widening a `varchar` copies the table depends on its byte length. The charset comes from the column's `charset:` or `collation:`, else the table's; with neither, utf8mb4 is assumed
 - Check constraint and generated column expressions are compared as written, ignoring only whitespace. MySQL rewrites expressions when it stores them, so a schema re-exported by Ridgepole can show them as changed. For example, MySQL 8.0 stores `age >= 0` as ``(`age` >= 0)`` and `upper(name)` as ``upper(`name`)``, which are reported as `add-check-constraint` and `change-column`. This is on purpose: telling a rewrite from a real change would need MySQL's full grammar, and a wrong guess could hide a change. Check those results by eye, and if the expression didn't really change, ignore them in `.miglint.yml` (see [Configuration](#configuration)) or write the expression in the schema file the way MySQL stores it
-- A `datetime` without `precision:` is read as precision 6, as ActiveRecord 7 and later create it
-- Rules don't take the database version or table size into account yet. For example, `add-index` is always a warning
+- Rules don't take table size into account. For example, `add-index` is always a warning
 - Drift between the production database and the schema file is out of scope. Use `ridgepole --dry-run` for that
 
 ## License
