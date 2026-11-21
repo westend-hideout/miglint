@@ -81,7 +81,7 @@ miglint never silently passes what it can't parse: such statements are reported 
 
 ### Column removal and `ignored_columns`
 
-When a column is removed, miglint reads the models in `app/models` **at the merge base** (the code that is running) and checks the `ignored_columns` of every model that uses the table. A model deleted or moved on your branch is still checked, and a model that only exists on your branch isn't. `app/models` is looked up next to the schema file (`<app>/db/Schemafile` → `<app>/app/models`), so a Rails app in a subdirectory of a monorepo works.
+When a column is removed, miglint reads the models in `app/models` **at the merge base** (the code that is running) and checks the `ignored_columns` of every model that uses the table. A model deleted or moved on your branch is still checked, and a model that only exists on your branch isn't. `app/models` is looked up next to the `db/` directory the schema file is in (`<app>/db/Schemafile` or `<app>/db/schemata/Schemafile` → `<app>/app/models`), so a Rails app in a subdirectory of a monorepo works. Symbolic links in `app/models` are followed, to files and to directories.
 
 | State | Result |
 |---|---|
@@ -91,10 +91,11 @@ When a column is removed, miglint reads the models in `app/models` **at the merg
 | A model's `ignored_columns` or `table_name` is built dynamically, or a model file isn't valid Ruby | Error |
 | No model found, or comparing with `--old` | Error |
 
-- Supported forms: `self.ignored_columns = [...]`, `self.ignored_columns += [...]` and `self.only_columns = [...]` (including `%w[]`, `%i[]`, and `.freeze`)
-- Table names follow Rails: `self.table_name`, the class name pluralized with ActiveSupport's rules, STI subclasses use their superclass's table, and classes nested in a model get its singular table name as a prefix. `ignored_columns` is inherited from the superclass (`=` replaces it, `+=` adds to it)
+- Supported forms: `self.ignored_columns = [...]`, `self.ignored_columns += [...]` and `self.only_columns = [...]` (including `%w[]`, `%i[]`, and `.freeze`), in the class body or in the `included do ... end` block of a concern in `app/models` that the class `include`s. Reading the setting inside a method, or mentioning it in a string or comment, is fine
+- Models are classes defined with `class`, or with `Foo = Class.new(ApplicationRecord) do ... end`
+- Table names follow Rails: `self.table_name`, the class name pluralized with ActiveSupport's rules (not pluralized with `self.pluralize_table_names = false`, which subclasses inherit), STI subclasses use their superclass's table, and classes nested in a model get its singular table name as a prefix. `ignored_columns` is inherited from the superclass (`=` replaces it, `+=` adds to it)
 - `abstract_class` models are skipped. If several models use the same table, all of them are checked
-- Not supported yet: `table_name_prefix`, and models outside `app/models` (engines, packs)
+- Not supported yet: `table_name_prefix` / `table_name_suffix`, `pluralize_table_names` set in `config/` (e.g. `config.active_record.pluralize_table_names = false`), and models outside `app/models` (engines, packs)
 
 ## Configuration
 

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -5,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 
 use miglint::config::{self, Config};
-use miglint::git::Repo;
+use miglint::git::{Repo, TreeEntry};
 use miglint::models::{IgnoredStatus, Models, ignored_status};
 use miglint::report::{Paths, render, render_github};
 use miglint::rules::Severity;
@@ -217,14 +218,15 @@ fn parent_dir(relative: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The Rails app's `app/models`, relative to the repository root. The app root is the directory of the
-/// schema file, or its parent if the file is in `db/` (so a Rails app in a subdirectory of a monorepo works).
+/// The Rails app's `app/models`, relative to the repository root. The app root is the directory that
+/// contains the `db/` the schema file is in (also deeper, like `db/schemata/Schemafile`), or the schema
+/// file's directory if it isn't in a `db/` (so a Rails app in a subdirectory of a monorepo works).
 fn models_dir_for(schema: &str) -> String {
     let dir = parent_dir(schema);
-    let root = match dir.rsplit_once('/') {
-        Some((parent, "db")) => parent.to_string(),
-        None if dir == "db" => String::new(),
-        _ => dir,
+    let parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
+    let root = match parts.iter().rposition(|part| *part == "db") {
+        Some(db) => parts[..db].join("/"),
+        None => dir.clone(),
     };
     join_path(&root, "app/models")
 }
@@ -245,25 +247,96 @@ fn fs_loader(dir: &Path) -> impl Fn(&str) -> Result<Option<String>> + '_ {
     }
 }
 
-/// Reads the models under `models_dir` at the merge base.
+/// Reads the models under `models_dir` at the merge base. Symbolic links are followed within the
+/// commit, as Rails loads the file a link points to: a model is reported at the link's path.
 fn read_base_models(repo: &Repo, commit: &str, models_dir: &str) -> Result<Models> {
-    let files: Vec<String> = repo
-        .list_files(commit, models_dir)?
-        .into_iter()
-        .filter(|path| path.ends_with(".rb"))
-        .collect();
     let mut models = Models::default();
-    for (path, source) in repo.read_files(commit, &files)? {
-        models.add_file(&path, &source);
+    // (path under models_dir, path of the file in the commit)
+    let mut files = Vec::new();
+    for entry in repo.list_entries(commit, models_dir, true)? {
+        let label = entry.path.clone();
+        collect_base_entry(repo, commit, entry, &label, &mut files, &mut models, 0)?;
+    }
+    // Sorted like the working tree, so that reopened classes are merged in the same order on both sides
+    files.sort();
+    let paths: Vec<String> = files.iter().map(|(_, path)| path.clone()).collect();
+    for ((label, _), (_, source)) in files.iter().zip(repo.read_files(commit, &paths)?) {
+        models.add_file(label, &source);
     }
     Ok(models)
 }
 
-/// Reads the models under `models_dir` in the working tree.
+const MAX_LINK_DEPTH: usize = 8;
+
+/// Adds a model file found at `label`. A symbolic link is followed to its target in the same commit;
+/// a link that can't be followed makes the file unreadable (if it is a `.rb` file Rails would load).
+fn collect_base_entry(
+    repo: &Repo,
+    commit: &str,
+    entry: TreeEntry,
+    label: &str,
+    files: &mut Vec<(String, String)>,
+    models: &mut Models,
+    depth: usize,
+) -> Result<()> {
+    if entry.is_file() {
+        if label.ends_with(".rb") {
+            files.push((label.to_string(), entry.path));
+        }
+        return Ok(());
+    }
+    // Directories are listed recursively, and submodules aren't read
+    if !entry.is_symlink() {
+        return Ok(());
+    }
+    let mut unreadable = |reason: &str| {
+        if label.ends_with(".rb") {
+            models.add_unreadable(label, reason);
+        }
+    };
+    if depth >= MAX_LINK_DEPTH {
+        unreadable("too many levels of symbolic links");
+        return Ok(());
+    }
+    let target = String::from_utf8_lossy(&repo.read_blob(&entry.object)?).into_owned();
+    let resolved = join_path(&parent_dir(&entry.path), &target);
+    if target.starts_with('/') || resolved.split('/').next() == Some("..") {
+        unreadable("a symbolic link outside the repository");
+        return Ok(());
+    }
+    let Some(found) = repo
+        .list_entries(commit, &resolved, false)?
+        .into_iter()
+        .find(|found| found.path == resolved)
+    else {
+        unreadable("a symbolic link to a missing file");
+        return Ok(());
+    };
+    if found.is_dir() {
+        for inner in repo.list_entries(commit, &resolved, true)? {
+            let suffix = inner.path.strip_prefix(&resolved).unwrap_or(&inner.path);
+            let inner_label = format!("{label}{suffix}");
+            collect_base_entry(repo, commit, inner, &inner_label, files, models, depth + 1)?;
+        }
+        Ok(())
+    } else {
+        collect_base_entry(repo, commit, found, label, files, models, depth + 1)
+    }
+}
+
+/// Reads the models under `models_dir` in the working tree, following symbolic links.
 fn read_head_models(root: &Path, models_dir: &str) -> Result<Models> {
     let mut files = Vec::new();
     let mut directories = vec![root.join(models_dir)];
+    let mut visited = BTreeSet::new();
     while let Some(directory) = directories.pop() {
+        // A linked directory may point back to a directory above it
+        let Ok(canonical) = directory.canonicalize() else {
+            continue;
+        };
+        if !visited.insert(canonical) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&directory) else {
             continue;
         };
@@ -285,9 +358,15 @@ fn read_head_models(root: &Path, models_dir: &str) -> Result<Models> {
     files.sort();
     let mut models = Models::default();
     for (relative, path) in files {
-        let source =
-            std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        models.add_file(&relative, &source);
+        match std::fs::read(&path) {
+            Ok(source) => models.add_file(&relative, &source),
+            Err(_) if path.is_symlink() && !path.exists() => {
+                models.add_unreadable(&relative, "a symbolic link to a missing file");
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot read {}", path.display()));
+            }
+        }
     }
     Ok(models)
 }

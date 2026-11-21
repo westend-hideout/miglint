@@ -9,10 +9,12 @@
 //! `ignored_columns`, `only_columns` in `model_schema.rb`).
 
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 
-use regex::Regex;
-use ruby_prism::Node;
+use ruby_prism::{
+    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, ClassNode,
+    ConstantPathWriteNode, ConstantWriteNode, DefNode, ModuleNode, Node, StringNode, SymbolNode,
+    Visit,
+};
 
 use crate::inflector::{demodulize, pluralize, singularize, underscore};
 use crate::ruby::{line_of, source_text, split_arguments, string_list, string_value};
@@ -29,10 +31,69 @@ pub struct Model {
     /// The modules and classes the class is defined in, outermost first (for resolving constants).
     pub namespace: Vec<String>,
     pub table_name: TableName,
-    pub ignored_columns: Setting,
-    pub only_columns: Setting,
+    /// How the class body changes `ignored_columns`, in order (including concerns it includes).
+    pub ignored_columns: Vec<Step>,
+    pub only_columns: Vec<Step>,
+    /// `self.pluralize_table_names = ...`, a class attribute that subclasses inherit.
+    pub pluralize_table_names: Flag,
     pub is_abstract: bool,
     pub line: usize,
+}
+
+/// One change to `ignored_columns` or `only_columns` in a class body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Set in the class body itself.
+    Own(Setting),
+    /// `include SoftDeletable`: runs the `included do ... end` block of that concern, if it is in app/models.
+    Include {
+        name: String,
+        /// The lexical scopes the `include` is written in, outermost first (for resolving the constant).
+        scope: Vec<String>,
+    },
+}
+
+/// A boolean class attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flag {
+    /// Not set, so the superclass's value applies.
+    Inherit,
+    Value(bool),
+    /// Set in a way that can't be read statically.
+    Unreadable,
+}
+
+/// A module with an `included do ... end` block (an `ActiveSupport::Concern`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Concern {
+    /// The fully qualified module name.
+    pub name: String,
+    /// The concerns it includes (included into the class first), then its `included` block.
+    pub ignored_columns: Vec<Step>,
+    pub only_columns: Vec<Step>,
+}
+
+/// Which of the two settings to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    IgnoredColumns,
+    OnlyColumns,
+}
+
+impl Field {
+    fn of_model(self, model: &Model) -> &[Step] {
+        match self {
+            Self::IgnoredColumns => &model.ignored_columns,
+            Self::OnlyColumns => &model.only_columns,
+        }
+    }
+
+    fn of_concern(self, concern: &Concern) -> &[Step] {
+        match self {
+            Self::IgnoredColumns => &concern.ignored_columns,
+            Self::OnlyColumns => &concern.only_columns,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,8 +127,10 @@ pub struct UnreadableTableName;
 #[derive(Debug, Default, Clone)]
 pub struct Models {
     pub models: Vec<Model>,
-    /// Model files that aren't valid Ruby. Their classes can't be known.
-    pub unparsable_files: Vec<String>,
+    pub concerns: Vec<Concern>,
+    /// Model files that can't be read, with the reason (such as not being valid Ruby).
+    /// Their classes can't be known.
+    pub unreadable_files: Vec<(String, String)>,
 }
 
 /// The effective list of ignored columns of a model.
@@ -99,27 +162,26 @@ impl Models {
     pub fn add_file(&mut self, path: &str, source: &[u8]) {
         let result = ruby_prism::parse(source);
         if result.errors().next().is_some() {
-            self.unparsable_files.push(path.to_string());
+            self.add_unreadable(path, "it isn't valid Ruby");
             return;
-        }
-        // Comments are blanked out so that the word ignored_columns in a comment doesn't count
-        let mut text = source.to_vec();
-        for comment in result.comments() {
-            let location = comment.location();
-            for byte in &mut text[location.start() as usize..location.end() as usize] {
-                *byte = b' ';
-            }
         }
         let root = result.node();
         let mut found = Vec::new();
+        let mut concerns = Vec::new();
         if let Some(program) = root.as_program_node() {
             let mut reader = FileReader {
                 path,
-                text: &text,
                 models: &mut found,
+                concerns: &mut concerns,
             };
             for statement in program.statements().body().iter() {
                 reader.collect(&statement, &[]);
+            }
+        }
+        // Ruby raises an error for a second `included` block, so the first one is kept
+        for concern in concerns {
+            if !self.concerns.iter().any(|c| c.name == concern.name) {
+                self.concerns.push(concern);
             }
         }
         for model in found {
@@ -134,6 +196,12 @@ impl Models {
         }
     }
 
+    /// A model file that can't be read, such as a symbolic link to a missing file.
+    pub fn add_unreadable(&mut self, path: &str, reason: &str) {
+        self.unreadable_files
+            .push((path.to_string(), reason.to_string()));
+    }
+
     fn by_name(&self, class_name: &str) -> Option<&Model> {
         self.models.iter().find(|m| m.class_name == class_name)
     }
@@ -141,17 +209,18 @@ impl Models {
     /// Resolves a constant as Ruby would from inside `namespace`: from the innermost scope outward.
     /// `exclude` is the class being defined, which doesn't exist yet when its superclass is evaluated.
     fn find(&self, name: &str, namespace: &[String], exclude: &str) -> Option<&Model> {
-        if let Some(absolute) = name.strip_prefix("::") {
-            return self.by_name(absolute);
-        }
-        (0..=namespace.len()).rev().find_map(|depth| {
-            let mut candidate = namespace[..depth].to_vec();
-            candidate.push(name.to_string());
-            let candidate = candidate.join("::");
+        resolve_constant(name, namespace, |candidate| {
             if candidate == exclude {
-                return None;
+                None
+            } else {
+                self.by_name(candidate)
             }
-            self.by_name(&candidate)
+        })
+    }
+
+    fn find_concern(&self, name: &str, scope: &[String]) -> Option<&Concern> {
+        resolve_constant(name, scope, |candidate| {
+            self.concerns.iter().find(|c| c.name == candidate)
         })
     }
 
@@ -224,13 +293,17 @@ impl Models {
     }
 
     /// `compute_table_name` for a base class. A class whose module parent (from its name, as
-    /// `module_parent` in Rails) is a non-abstract model gets that model's singular table name as a prefix.
+    /// `module_parent` in Rails) is a non-abstract model gets that model's table name as a prefix,
+    /// singularized if that model pluralizes table names.
     fn compute_table_name(
         &self,
         model: &Model,
         depth: usize,
     ) -> Result<Option<String>, UnreadableTableName> {
-        let own = pluralize(&underscore(demodulize(&model.class_name)));
+        let mut own = underscore(demodulize(&model.class_name));
+        if self.pluralizes(model, 0)? {
+            own = pluralize(&own);
+        }
         let parent = model
             .class_name
             .rsplit_once("::")
@@ -238,17 +311,35 @@ impl Models {
             .filter(|parent| !parent.is_abstract && self.is_record(parent));
         match parent {
             Some(parent) => match self.table_of_depth(parent, depth + 1)? {
-                Some(table) => Ok(Some(format!("{}_{own}", singularize(&table)))),
+                Some(table) if self.pluralizes(parent, 0)? => {
+                    Ok(Some(format!("{}_{own}", singularize(&table))))
+                }
+                Some(table) => Ok(Some(format!("{table}_{own}"))),
                 None => Ok(Some(own)),
             },
             None => Ok(Some(own)),
         }
     }
 
+    /// `pluralize_table_names`, inherited from the superclass (true for ActiveRecord::Base).
+    fn pluralizes(&self, model: &Model, depth: usize) -> Result<bool, UnreadableTableName> {
+        if depth > 32 {
+            return Err(UnreadableTableName);
+        }
+        match model.pluralize_table_names {
+            Flag::Value(value) => Ok(value),
+            Flag::Unreadable => Err(UnreadableTableName),
+            Flag::Inherit => match self.superclass_of(model) {
+                Some(parent) => self.pluralizes(parent, depth + 1),
+                None => Ok(true),
+            },
+        }
+    }
+
     /// The effective ignored_columns and only_columns of a model, including what it inherits.
     pub fn ignored_of(&self, model: &Model) -> Ignored {
-        let ignored = self.setting_of(model, |m| &m.ignored_columns, 0);
-        let only = self.setting_of(model, |m| &m.only_columns, 0);
+        let ignored = self.setting_of(model, Field::IgnoredColumns, 0);
+        let only = self.setting_of(model, Field::OnlyColumns, 0);
         match (ignored, only) {
             (Some(ignored), Some(only)) => Ignored::Columns {
                 ignored: ignored.unwrap_or_default(),
@@ -262,7 +353,7 @@ impl Models {
     fn setting_of(
         &self,
         model: &Model,
-        field: fn(&Model) -> &Setting,
+        field: Field,
         depth: usize,
     ) -> Option<Option<BTreeSet<String>>> {
         if depth > 32 {
@@ -272,17 +363,89 @@ impl Models {
             Some(parent) => self.setting_of(parent, field, depth + 1),
             None => Some(None),
         };
-        match field(model) {
+        let mut included = self.ancestor_concerns(model);
+        match self.apply_steps(field.of_model(model), field, &mut included, 0) {
             Setting::Inherit => inherited(),
-            Setting::Set(columns) => Some(Some(columns.clone())),
+            Setting::Set(columns) => Some(Some(columns)),
             Setting::Add(columns) => {
                 let mut all = inherited()?.unwrap_or_default();
-                all.extend(columns.iter().cloned());
+                all.extend(columns);
                 Some(Some(all))
             }
             Setting::Unreadable => None,
         }
     }
+
+    /// The setting after the steps of a class body, with included concerns expanded.
+    /// A module that isn't a concern in app/models (e.g. from a gem) changes nothing, and neither does
+    /// a concern in `included` (already included by this class or a superclass), as Ruby skips it.
+    fn apply_steps(
+        &self,
+        steps: &[Step],
+        field: Field,
+        included: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Setting {
+        let mut current = Setting::Inherit;
+        for step in steps {
+            let next = match step {
+                Step::Own(setting) => setting.clone(),
+                Step::Include { name, scope } => match self.find_concern(name, scope) {
+                    Some(_) if depth > 16 => Setting::Unreadable,
+                    Some(concern) if included.insert(concern.name.clone()) => {
+                        self.apply_steps(field.of_concern(concern), field, included, depth + 1)
+                    }
+                    Some(_) | None => Setting::Inherit,
+                },
+            };
+            current = combine(current, next);
+        }
+        current
+    }
+
+    /// The concerns that the superclasses include, directly or through other concerns.
+    fn ancestor_concerns(&self, model: &Model) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut current = self.superclass_of(model);
+        for _ in 0..32 {
+            let Some(parent) = current else {
+                break;
+            };
+            self.collect_concerns(&parent.ignored_columns, &mut names, 0);
+            self.collect_concerns(&parent.only_columns, &mut names, 0);
+            current = self.superclass_of(parent);
+        }
+        names
+    }
+
+    fn collect_concerns(&self, steps: &[Step], names: &mut BTreeSet<String>, depth: usize) {
+        for step in steps {
+            if let Step::Include { name, scope } = step
+                && let Some(concern) = self.find_concern(name, scope)
+                && depth <= 16
+                && names.insert(concern.name.clone())
+            {
+                self.collect_concerns(&concern.ignored_columns, names, depth + 1);
+                self.collect_concerns(&concern.only_columns, names, depth + 1);
+            }
+        }
+    }
+}
+
+/// Resolves a constant as Ruby would from inside `scope`: from the innermost scope outward.
+fn resolve_constant<'a, T>(
+    name: &str,
+    scope: &[String],
+    lookup: impl Fn(&str) -> Option<&'a T>,
+) -> Option<&'a T> {
+    if let Some(absolute) = name.strip_prefix("::") {
+        return lookup(absolute);
+    }
+    (0..=scope.len()).rev().find_map(|depth| {
+        let mut candidate = scope[..depth].to_vec();
+        candidate.push(name.to_string());
+        lookup(&candidate.join("::"))
+    })
 }
 
 /// Merges a reopened class into its earlier definition, applying the later settings on top.
@@ -293,15 +456,12 @@ fn reopen(existing: &mut Model, later: Model) {
     if later.table_name != TableName::Inferred {
         existing.table_name = later.table_name;
     }
+    if later.pluralize_table_names != Flag::Inherit {
+        existing.pluralize_table_names = later.pluralize_table_names;
+    }
     existing.is_abstract |= later.is_abstract;
-    existing.ignored_columns = combine(
-        std::mem::replace(&mut existing.ignored_columns, Setting::Inherit),
-        later.ignored_columns,
-    );
-    existing.only_columns = combine(
-        std::mem::replace(&mut existing.only_columns, Setting::Inherit),
-        later.only_columns,
-    );
+    existing.ignored_columns.extend(later.ignored_columns);
+    existing.only_columns.extend(later.only_columns);
 }
 
 /// The setting after `earlier` and then `later` are applied.
@@ -322,21 +482,10 @@ fn combine(earlier: Setting, later: Setting) -> Setting {
     }
 }
 
-/// `ignored_columns` or `only_columns` as a whole word, so that `ignored_columns_report` doesn't count.
-static SETTING_WORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(ignored_columns|only_columns)\b").expect("valid regex"));
-/// An assignment to `self.table_name` (not `==`).
-static TABLE_NAME_WRITE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bself\.table_name\s*=([^=~]|$)").expect("valid regex"));
-/// A `table_name` method, including one in `class << self`.
-static TABLE_NAME_METHOD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bdef\s+(self\.)?table_name\b").expect("valid regex"));
-
 struct FileReader<'a> {
     path: &'a str,
-    /// The source with comments blanked out.
-    text: &'a [u8],
     models: &'a mut Vec<Model>,
+    concerns: &'a mut Vec<Concern>,
 }
 
 impl FileReader<'_> {
@@ -349,92 +498,315 @@ impl FileReader<'_> {
                     .split("::")
                     .map(String::from),
             );
-            for statement in body_statements(module.body()) {
+            let statements = body_statements(module.body().as_ref());
+            if let Some(concern) = read_concern(&statements, &inner) {
+                self.concerns.push(concern);
+            }
+            for statement in &statements {
+                self.collect(statement, &inner);
+            }
+            return;
+        }
+        if let Some(class) = node.as_class_node() {
+            let class_name = qualified_name(constant_name(&class.constant_path()), namespace);
+            let superclass = class.superclass().as_ref().and_then(constant_reference);
+            let body = class.body();
+            self.read_class(
+                class_name.clone(),
+                superclass,
+                body.as_ref(),
+                namespace,
+                node,
+            );
+            let inner: Vec<String> = class_name.split("::").map(String::from).collect();
+            for statement in body_statements(body.as_ref()) {
                 self.collect(&statement, &inner);
             }
             return;
         }
-        let Some(class) = node.as_class_node() else {
-            return;
+        // `Account = Class.new(ApplicationRecord) { ... }`, which Rails names after the constant
+        let written = if let Some(write) = node.as_constant_write_node() {
+            Some((
+                String::from_utf8_lossy(write.name().as_slice()).into_owned(),
+                write.value(),
+            ))
+        } else {
+            node.as_constant_path_write_node()
+                .map(|write| (constant_name(&write.target().as_node()), write.value()))
         };
-        let written = constant_name(&class.constant_path());
-        let class_name = match written.strip_prefix("::") {
-            Some(absolute) => absolute.to_string(),
-            None => {
-                let mut parts = namespace.to_vec();
-                parts.push(written);
-                parts.join("::")
+        if let Some((written, value)) = written
+            && let Some((superclass, body)) = class_new(&value)
+        {
+            let class_name = qualified_name(written, namespace);
+            self.read_class(class_name, superclass, body.as_ref(), namespace, node);
+            // Constants and classes in the block belong to the enclosing scope, not to the new class
+            for statement in body_statements(body.as_ref()) {
+                self.collect(&statement, namespace);
             }
-        };
-        let superclass = class.superclass().and_then(|node| {
-            (node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some())
-                .then(|| constant_name(&node))
-        });
-        let statements = body_statements(class.body());
+        }
+    }
 
+    fn read_class(
+        &mut self,
+        class_name: String,
+        superclass: Option<String>,
+        body: Option<&Node<'_>>,
+        namespace: &[String],
+        node: &Node<'_>,
+    ) {
+        let scope: Vec<String> = class_name.split("::").map(String::from).collect();
         let mut model = Model {
             path: self.path.to_string(),
-            class_name: class_name.clone(),
+            class_name,
             superclass,
             namespace: namespace.to_vec(),
             table_name: TableName::Inferred,
-            ignored_columns: Setting::Inherit,
-            only_columns: Setting::Inherit,
+            ignored_columns: Vec::new(),
+            only_columns: Vec::new(),
+            pluralize_table_names: Flag::Inherit,
             is_abstract: false,
             line: line_of(node),
         };
-        let mut recognized = Recognized::default();
-        for statement in &statements {
-            read_class_statement(statement, &mut model, &mut recognized);
+        let mut recognized = Uses::default();
+        for statement in body_statements(body) {
+            read_class_statement(&statement, &mut model, &mut recognized, &scope);
         }
-
-        // Text of the class body outside nested classes and modules
-        let mut body = Vec::new();
-        if let Some(node) = class.body() {
-            let location = node.location();
-            let (start, end) = (location.start() as usize, location.end() as usize);
-            let nested: Vec<(usize, usize)> = statements
-                .iter()
-                .filter(|s| s.as_class_node().is_some() || s.as_module_node().is_some())
-                .map(|s| (s.location().start() as usize, s.location().end() as usize))
-                .collect();
-            for (i, byte) in self.text[start..end].iter().enumerate() {
-                let offset = start + i;
-                let in_nested = nested.iter().any(|(s, e)| (*s..*e).contains(&offset));
-                body.push(if in_nested { b' ' } else { *byte });
-            }
+        // A use that isn't one of the forms read above (inside a condition or a method, or built dynamically)
+        let uses = Uses::of(body);
+        if uses.settings > recognized.settings {
+            model.ignored_columns = vec![Step::Own(Setting::Unreadable)];
         }
-        let body = String::from_utf8_lossy(&body);
-        // A use of ignored_columns / only_columns / table_name= that isn't one of the forms read above
-        // (inside a condition, a method, or built dynamically)
-        if SETTING_WORD.find_iter(&body).count() > recognized.settings {
-            model.ignored_columns = Setting::Unreadable;
-        }
-        if TABLE_NAME_WRITE.find_iter(&body).count() > recognized.table_names
-            || TABLE_NAME_METHOD.is_match(&body)
-        {
+        if uses.table_names > recognized.table_names || uses.table_name_method {
             model.table_name = TableName::Unreadable;
         }
-
+        if uses.pluralize > recognized.pluralize {
+            model.pluralize_table_names = Flag::Unreadable;
+        }
         // A class without a superclass may be a reopened model, so it is kept to be merged
         self.models.push(model);
-        let inner: Vec<String> = class_name.split("::").map(String::from).collect();
-        for statement in &statements {
-            self.collect(statement, &inner);
+    }
+}
+
+/// The class name for a constant written inside `namespace`.
+fn qualified_name(written: String, namespace: &[String]) -> String {
+    match written.strip_prefix("::") {
+        Some(absolute) => absolute.to_string(),
+        None => {
+            let mut parts = namespace.to_vec();
+            parts.push(written);
+            parts.join("::")
         }
     }
 }
 
-/// How many uses of each setting `read_class_statement` could read.
+/// A constant as written (`Foo`, `Admin::Foo`, `::Foo`), or `None` for anything else.
+fn constant_reference(node: &Node<'_>) -> Option<String> {
+    (node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some())
+        .then(|| constant_name(node))
+}
+
+/// `Class.new(Superclass) { ... }`: the superclass (if it is a constant) and the block's body.
+fn class_new<'pr>(node: &Node<'pr>) -> Option<(Option<String>, Option<Node<'pr>>)> {
+    let call = node.as_call_node()?;
+    let receiver = call.receiver()?;
+    if call.name().as_slice() != b"new"
+        || constant_reference(&receiver)?.trim_start_matches("::") != "Class"
+    {
+        return None;
+    }
+    let (arguments, _) = split_arguments(&call);
+    let superclass = arguments.first().and_then(constant_reference);
+    let body = call
+        .block()
+        .and_then(|block| block.as_block_node())
+        .and_then(|block| block.body());
+    Some((superclass, body))
+}
+
+/// A module with an `included do ... end` block. The concerns it includes are included into the class
+/// before the block runs (`ActiveSupport::Concern#append_features`).
+fn read_concern(statements: &[Node<'_>], scope: &[String]) -> Option<Concern> {
+    let included = statements.iter().find_map(|statement| {
+        let call = statement.as_call_node()?;
+        (call.name().as_slice() == b"included"
+            && call.receiver().is_none()
+            && call.arguments().is_none())
+        .then(|| call.block()?.as_block_node())
+        .flatten()
+    })?;
+    // Only ignored_columns and only_columns are read from the block
+    let mut model = Model {
+        path: String::new(),
+        class_name: String::new(),
+        superclass: None,
+        namespace: Vec::new(),
+        table_name: TableName::Inferred,
+        ignored_columns: Vec::new(),
+        only_columns: Vec::new(),
+        pluralize_table_names: Flag::Inherit,
+        is_abstract: false,
+        line: 0,
+    };
+    let mut recognized = Uses::default();
+    for statement in statements {
+        if let Some(steps) = include_steps(statement, scope) {
+            model.ignored_columns.extend(steps.clone());
+            model.only_columns.extend(steps);
+        }
+    }
+    let body = included.body();
+    for statement in body_statements(body.as_ref()) {
+        read_class_statement(&statement, &mut model, &mut recognized, scope);
+    }
+    if Uses::of(body.as_ref()).settings > recognized.settings {
+        model.ignored_columns = vec![Step::Own(Setting::Unreadable)];
+    }
+    Some(Concern {
+        name: scope.join("::"),
+        ignored_columns: model.ignored_columns,
+        only_columns: model.only_columns,
+    })
+}
+
+/// `include A, B`: Ruby includes the last one first.
+fn include_steps(statement: &Node<'_>, scope: &[String]) -> Option<Vec<Step>> {
+    let call = statement.as_call_node()?;
+    if call.name().as_slice() != b"include"
+        || call
+            .receiver()
+            .is_some_and(|receiver| receiver.as_self_node().is_none())
+    {
+        return None;
+    }
+    let (arguments, _) = split_arguments(&call);
+    Some(
+        arguments
+            .iter()
+            .rev()
+            .filter_map(constant_reference)
+            .map(|name| Step::Include {
+                name,
+                scope: scope.to_vec(),
+            })
+            .collect(),
+    )
+}
+
+/// Counts the uses of `ignored_columns` / `only_columns`, `table_name=` and `pluralize_table_names=` in a
+/// class body, outside nested classes and modules. Mentions in strings and comments don't count, and
+/// neither does reading a setting inside a method, which runs later and can't change it at load time.
 #[derive(Default)]
-struct Recognized {
+struct Uses {
+    /// Writes of ignored_columns or only_columns anywhere, plus reads outside methods
+    /// (`ignored_columns << "a"` changes the list in place).
     settings: usize,
     table_names: usize,
+    /// A method named `table_name` (`def self.table_name`, or one in `class << self`).
+    table_name_method: bool,
+    pluralize: usize,
+    /// How deep inside `def`s the visitor is.
+    in_def: usize,
+}
+
+impl Uses {
+    fn of(body: Option<&Node<'_>>) -> Self {
+        let mut uses = Self::default();
+        if let Some(body) = body {
+            uses.visit(body);
+        }
+        uses
+    }
+
+    /// A call to a setter or reader by name (including a name sent as a symbol or string).
+    fn count(&mut self, name: &[u8]) {
+        match name {
+            b"ignored_columns=" | b"only_columns=" => self.settings += 1,
+            b"ignored_columns" | b"only_columns" if self.in_def == 0 => self.settings += 1,
+            b"table_name=" => self.table_names += 1,
+            b"pluralize_table_names=" => self.pluralize += 1,
+            _ => {}
+        }
+    }
+
+    /// `x op= value`, which writes `x`.
+    fn count_write(&mut self, read_name: &[u8]) {
+        let mut name = read_name.to_vec();
+        name.push(b'=');
+        self.count(&name);
+    }
+}
+
+impl<'pr> Visit<'pr> for Uses {
+    // Nested classes and modules are read on their own
+    fn visit_class_node(&mut self, _node: &ClassNode<'pr>) {}
+
+    fn visit_module_node(&mut self, _node: &ModuleNode<'pr>) {}
+
+    fn visit_constant_write_node(&mut self, node: &ConstantWriteNode<'pr>) {
+        if class_new(&node.value()).is_none() {
+            ruby_prism::visit_constant_write_node(self, node);
+        }
+    }
+
+    fn visit_constant_path_write_node(&mut self, node: &ConstantPathWriteNode<'pr>) {
+        if class_new(&node.value()).is_none() {
+            ruby_prism::visit_constant_path_write_node(self, node);
+        }
+    }
+
+    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
+        if node.name().as_slice() == b"table_name" {
+            self.table_name_method = true;
+        }
+        self.in_def += 1;
+        ruby_prism::visit_def_node(self, node);
+        self.in_def -= 1;
+    }
+
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        self.count(node.name().as_slice());
+        ruby_prism::visit_call_node(self, node);
+    }
+
+    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
+        self.count_write(node.read_name().as_slice());
+        ruby_prism::visit_call_operator_write_node(self, node);
+    }
+
+    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
+        self.count_write(node.read_name().as_slice());
+        ruby_prism::visit_call_or_write_node(self, node);
+    }
+
+    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
+        self.count_write(node.read_name().as_slice());
+        ruby_prism::visit_call_and_write_node(self, node);
+    }
+
+    // `send(:ignored_columns=, ...)`. Other strings don't count
+    fn visit_symbol_node(&mut self, node: &SymbolNode<'pr>) {
+        if node.unescaped().ends_with(b"=") {
+            self.count(node.unescaped());
+        }
+    }
+
+    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
+        if node.unescaped().ends_with(b"=") {
+            self.count(node.unescaped());
+        }
+    }
 }
 
 /// Reads `self.table_name = ...`, `self.abstract_class = true`, `primary_abstract_class`,
+/// `self.pluralize_table_names = true / false`, `include SomeConcern`,
 /// `self.ignored_columns = / += [...]` and `self.only_columns = / += [...]`.
-fn read_class_statement(statement: &Node<'_>, model: &mut Model, recognized: &mut Recognized) {
+/// Counts what it reads in `recognized`, to compare with all the uses in the class body.
+fn read_class_statement(
+    statement: &Node<'_>,
+    model: &mut Model,
+    recognized: &mut Uses,
+    scope: &[String],
+) {
     if let Some(call) = statement.as_call_node()
         && call.name().as_slice() == b"primary_abstract_class"
         && call
@@ -442,6 +814,11 @@ fn read_class_statement(statement: &Node<'_>, model: &mut Model, recognized: &mu
             .is_none_or(|receiver| receiver.as_self_node().is_some())
     {
         model.is_abstract = true;
+        return;
+    }
+    if let Some(steps) = include_steps(statement, scope) {
+        model.ignored_columns.extend(steps.clone());
+        model.only_columns.extend(steps);
         return;
     }
     if let Some(call) = statement.as_call_node()
@@ -462,6 +839,14 @@ fn read_class_statement(statement: &Node<'_>, model: &mut Model, recognized: &mu
             b"abstract_class=" => {
                 model.is_abstract = value.map(source_text).as_deref() == Some("true");
             }
+            b"pluralize_table_names=" => {
+                recognized.pluralize += 1;
+                model.pluralize_table_names = match value.map(source_text).as_deref() {
+                    Some("true") => Flag::Value(true),
+                    Some("false") => Flag::Value(false),
+                    _ => Flag::Unreadable,
+                };
+            }
             b"ignored_columns=" | b"only_columns=" => {
                 recognized.settings += 1;
                 let setting = match value.and_then(columns_of) {
@@ -469,9 +854,9 @@ fn read_class_statement(statement: &Node<'_>, model: &mut Model, recognized: &mu
                     None => Setting::Unreadable,
                 };
                 if call.name().as_slice() == b"ignored_columns=" {
-                    model.ignored_columns = setting;
+                    model.ignored_columns.push(Step::Own(setting));
                 } else {
-                    model.only_columns = setting;
+                    model.only_columns.push(Step::Own(setting));
                 }
             }
             _ => {}
@@ -485,7 +870,7 @@ fn read_class_statement(statement: &Node<'_>, model: &mut Model, recognized: &mu
             .is_some_and(|receiver| receiver.as_self_node().is_some())
         && write.binary_operator().as_slice() == b"+"
     {
-        let field = match write.read_name().as_slice() {
+        let steps = match write.read_name().as_slice() {
             b"ignored_columns" => &mut model.ignored_columns,
             b"only_columns" => &mut model.only_columns,
             _ => return,
@@ -495,7 +880,7 @@ fn read_class_statement(statement: &Node<'_>, model: &mut Model, recognized: &mu
             Some(columns) => Setting::Add(columns),
             None => Setting::Unreadable,
         };
-        *field = combine(std::mem::replace(field, Setting::Inherit), added);
+        steps.push(Step::Own(added));
     }
 }
 
@@ -537,7 +922,7 @@ fn constant_name(node: &Node<'_>) -> String {
     source_text(node).split_whitespace().collect()
 }
 
-fn body_statements<'pr>(body: Option<Node<'pr>>) -> Vec<Node<'pr>> {
+fn body_statements<'pr>(body: Option<&Node<'pr>>) -> Vec<Node<'pr>> {
     body.and_then(|body| body.as_statements_node())
         .map(|statements| statements.body().iter().collect())
         .unwrap_or_default()
@@ -580,9 +965,9 @@ pub fn ignored_status(
         }
     };
 
-    for path in &base.unparsable_files {
+    for (path, reason) in &base.unreadable_files {
         consider(IgnoredStatus::Unreadable {
-            model: format!("{path} (it isn't valid Ruby)"),
+            model: format!("{path} ({reason})"),
         });
     }
     for model in base
@@ -967,6 +1352,198 @@ end
         ] {
             assert_eq!(table(source, "Foo"), Err(UnreadableTableName), "{source}");
         }
+    }
+
+    #[test]
+    fn reads_models_created_with_class_new() {
+        let source = r#"
+Account = Class.new(ApplicationRecord) { self.table_name = "accounts" }
+module Admin
+  Member = Class.new(::ApplicationRecord) do
+    self.ignored_columns = ["nickname"]
+  end
+end
+Plain = Class.new
+"#;
+        assert_eq!(
+            tables(source),
+            [
+                ("Account".to_string(), Some("accounts".to_string())),
+                ("Admin::Member".to_string(), Some("members".to_string())),
+            ]
+        );
+        assert_eq!(ignored(source, "Admin::Member"), columns(&["nickname"]));
+        // A table name set inside the block belongs to that class, not to the class it is written in
+        let nested = "class User < ApplicationRecord\n  Note = Class.new(ApplicationRecord) { self.table_name = \"notes\" }\nend\n";
+        assert_eq!(
+            tables(nested),
+            [
+                ("User".to_string(), Some("users".to_string())),
+                ("User::Note".to_string(), Some("notes".to_string())),
+            ]
+        );
+        // Constants assigned inside the block belong to the enclosing scope
+        let inside = "Outer = Class.new(ApplicationRecord) do\n  Inner = Class.new(ApplicationRecord)\nend\n";
+        assert_eq!(
+            tables(inside),
+            [
+                ("Outer".to_string(), Some("outers".to_string())),
+                ("Inner".to_string(), Some("inners".to_string())),
+            ]
+        );
+    }
+
+    /// Checked against ActiveRecord 8.1.4.1 (`undecorated_table_name`, `compute_table_name`).
+    #[test]
+    fn follows_pluralize_table_names() {
+        let source = r#"
+class ApplicationRecord < ActiveRecord::Base
+  primary_abstract_class
+  self.pluralize_table_names = false
+end
+class Person < ApplicationRecord
+  class Address < ApplicationRecord; end
+end
+class Order < ApplicationRecord
+  self.pluralize_table_names = true
+  class Item < ApplicationRecord; end
+end
+"#;
+        let found = tables(source);
+        let expected = [
+            ("ApplicationRecord", None),
+            ("Person", Some("person")),
+            // The parent's table name is singularized only when the parent pluralizes
+            ("Person::Address", Some("person_address")),
+            ("Order", Some("orders")),
+            ("Order::Item", Some("order_item")),
+        ];
+        let expected: Vec<(String, Option<String>)> = expected
+            .iter()
+            .map(|(c, t)| ((*c).to_string(), t.map(String::from)))
+            .collect();
+        assert_eq!(found, expected);
+        let dynamic =
+            "class Foo < ApplicationRecord\n  self.pluralize_table_names = ENV[\"X\"]\nend\n";
+        let loaded = models(&[("app/models/x.rb", dynamic)]);
+        assert_eq!(loaded.table_of(&loaded.models[0]), Err(UnreadableTableName));
+    }
+
+    #[test]
+    fn mentions_that_dont_change_ignored_columns_are_fine() {
+        let source = r#"
+class User < ApplicationRecord
+  self.ignored_columns = ["nickname"]
+  NOTE = "ignored_columns is set above"
+  def self.report
+    self.class.ignored_columns.join(", ")
+  end
+  def legacy?(column) = ignored_columns.include?(column)
+end
+"#;
+        assert_eq!(ignored(source, "User"), columns(&["nickname"]));
+        // Changes in other forms still can't be read
+        for source in [
+            "class User < ApplicationRecord\n  ignored_columns << \"a\"\nend\n",
+            "class User < ApplicationRecord\n  def self.setup = self.ignored_columns = [\"a\"]\nend\n",
+            "class User < ApplicationRecord\n  send(:ignored_columns=, [\"a\"])\nend\n",
+            "class User < ApplicationRecord\n  self.ignored_columns ||= [\"a\"]\nend\n",
+        ] {
+            assert_eq!(ignored(source, "User"), Ignored::Unreadable, "{source}");
+        }
+    }
+
+    #[test]
+    fn reads_ignored_columns_set_in_a_concern() {
+        let concern = r#"
+module SoftDeletable
+  extend ActiveSupport::Concern
+  included do
+    self.ignored_columns += ["deleted_at"]
+  end
+end
+"#;
+        let read = |model: &str, class_name: &str| {
+            let models = models(&[
+                ("app/models/concerns/soft_deletable.rb", concern),
+                ("app/models/user.rb", model),
+            ]);
+            let model = models
+                .models
+                .iter()
+                .find(|m| m.class_name == class_name)
+                .unwrap();
+            models.ignored_of(model)
+        };
+        assert_eq!(
+            read(
+                "class User < ApplicationRecord\n  include SoftDeletable\n  self.ignored_columns += [\"nickname\"]\nend\n",
+                "User"
+            ),
+            columns(&["deleted_at", "nickname"])
+        );
+        // `=` after the include replaces what the concern added
+        assert_eq!(
+            read(
+                "class User < ApplicationRecord\n  include SoftDeletable\n  self.ignored_columns = [\"nickname\"]\nend\n",
+                "User"
+            ),
+            columns(&["nickname"])
+        );
+        // Inherited by subclasses, and a concern that includes another one
+        let chain = models(&[
+            ("app/models/concerns/soft_deletable.rb", concern),
+            (
+                "app/models/concerns/archivable.rb",
+                "module Archivable\n  extend ActiveSupport::Concern\n  include SoftDeletable\n  included do\n    self.ignored_columns += [\"archived_at\"]\n  end\nend\n",
+            ),
+            (
+                "app/models/user.rb",
+                "class User < ApplicationRecord\n  include Archivable\nend\nclass Admin < User; end\n",
+            ),
+        ]);
+        let admin = chain
+            .models
+            .iter()
+            .find(|m| m.class_name == "Admin")
+            .unwrap();
+        assert_eq!(
+            chain.ignored_of(admin),
+            columns(&["archived_at", "deleted_at"])
+        );
+        // Including a concern that a superclass already includes doesn't run its block again
+        // (ActiveSupport 8.1.4.1, `append_features`), so the `=` in it doesn't drop "nickname"
+        let resetting = "module Legacy\n  extend ActiveSupport::Concern\n  included do\n    self.ignored_columns = [\"legacy\"]\n  end\nend\n";
+        let twice = models(&[
+            ("app/models/concerns/legacy.rb", resetting),
+            (
+                "app/models/user.rb",
+                "class User < ApplicationRecord\n  include Legacy\n  self.ignored_columns += [\"nickname\"]\nend\nclass Admin < User\n  include Legacy\nend\n",
+            ),
+        ]);
+        let admin = twice
+            .models
+            .iter()
+            .find(|m| m.class_name == "Admin")
+            .unwrap();
+        assert_eq!(twice.ignored_of(admin), columns(&["legacy", "nickname"]));
+        // A module that isn't in app/models (e.g. from a gem) changes nothing
+        assert_eq!(
+            read(
+                "class User < ApplicationRecord\n  include Discard::Model\n  self.ignored_columns += [\"nickname\"]\nend\n",
+                "User"
+            ),
+            columns(&["nickname"])
+        );
+        let dynamic = "module SoftDeletable\n  extend ActiveSupport::Concern\n  included do\n    self.ignored_columns += COLUMNS\n  end\nend\n";
+        let loaded = models(&[
+            ("app/models/concerns/soft_deletable.rb", dynamic),
+            (
+                "app/models/user.rb",
+                "class User < ApplicationRecord\n  include SoftDeletable\nend\n",
+            ),
+        ]);
+        assert_eq!(loaded.ignored_of(&loaded.models[0]), Ignored::Unreadable);
     }
 
     #[test]

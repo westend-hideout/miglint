@@ -18,6 +18,29 @@ pub struct Repo {
     root: PathBuf,
 }
 
+/// One entry of `git ls-tree`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    /// `100644` / `100755` for a file, `120000` for a symbolic link, `040000` for a directory.
+    pub mode: String,
+    pub object: String,
+    pub path: String,
+}
+
+impl TreeEntry {
+    pub fn is_symlink(&self) -> bool {
+        self.mode == "120000"
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.mode.starts_with("100")
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.mode == "040000"
+    }
+}
+
 impl Repo {
     /// Finds the repository containing `dir`.
     pub fn discover(dir: &Path) -> Result<Self> {
@@ -88,17 +111,45 @@ impl Repo {
         }
     }
 
-    /// The files under `dir` (relative to the repository root) at `commit`.
-    pub fn list_files(&self, commit: &str, dir: &str) -> Result<Vec<String>> {
-        let listing = git(
-            &self.root,
-            &["ls-tree", "-r", "-z", "--name-only", commit, "--", dir],
-        )?;
-        Ok(listing
+    /// The entries of `path` (relative to the repository root) at `commit`: with `recursive`, every file
+    /// under it (git lists a symbolic link as a file, even one to a directory); otherwise the entry itself.
+    pub fn list_entries(
+        &self,
+        commit: &str,
+        path: &str,
+        recursive: bool,
+    ) -> Result<Vec<TreeEntry>> {
+        let mut args = vec!["ls-tree", "-z"];
+        if recursive {
+            args.push("-r");
+        }
+        args.extend([commit, "--", path]);
+        let listing = git(&self.root, &args)?;
+        listing
             .split(|byte| *byte == 0)
-            .filter(|path| !path.is_empty())
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect())
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                // `<mode> <type> <object>\t<path>`
+                let entry = String::from_utf8_lossy(entry);
+                let (info, path) = entry
+                    .split_once('\t')
+                    .with_context(|| format!("unexpected git ls-tree output: {entry}"))?;
+                let mut fields = info.split(' ');
+                match (fields.next(), fields.next(), fields.next()) {
+                    (Some(mode), Some(_), Some(object)) => Ok(TreeEntry {
+                        mode: mode.to_string(),
+                        object: object.to_string(),
+                        path: path.to_string(),
+                    }),
+                    _ => bail!("unexpected git ls-tree output: {entry}"),
+                }
+            })
+            .collect()
+    }
+
+    /// The contents of a blob, such as the target path of a symbolic link.
+    pub fn read_blob(&self, object: &str) -> Result<Vec<u8>> {
+        git(&self.root, &["cat-file", "blob", object])
     }
 
     /// Reads several files at `commit` with one `git cat-file --batch`. Every file must exist and be readable.
