@@ -41,9 +41,10 @@ jobs:
         env:
           MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
         ports: ["3306:3306"]
-        # Over TCP, so that the temporary server the image starts first (without networking) doesn't count
+        # Over TCP, so that the temporary server the image starts first (without networking) doesn't count.
+        # With the mysql client, because the mysql:8.0.11 image has no mysqladmin
         options: >-
-          --health-cmd "mysqladmin ping -h127.0.0.1"
+          --health-cmd "mysql -h127.0.0.1 -uroot -e 'SELECT 1'"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 60
