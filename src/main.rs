@@ -11,6 +11,7 @@ use miglint::models::{IgnoredStatus, Models, ignored_status};
 use miglint::report::{Paths, render, render_github};
 use miglint::rules::Severity;
 use miglint::schema::{Schema, join_path};
+use miglint::version::Version;
 use miglint::{diff, rules, schema};
 
 /// Schema files to look for when no path is given, in order.
@@ -69,8 +70,27 @@ fn run(cli: &Cli) -> Result<bool> {
         Some(path) => path.clone(),
         None => find_default_path()?,
     };
+    let mut repo = match cli.old {
+        Some(_) => None,
+        None => Some(Repo::discover(dir_of(&path))?),
+    };
+    // The config is read first, because the versions in it change how schema files are read.
+    // It is looked up at the repository root when using git, otherwise in the current directory
+    let config_path = match (&cli.config, &repo) {
+        (Some(path), _) => path.clone(),
+        (None, Some(repo)) => repo.root().join(config::FILE_NAME),
+        (None, None) => PathBuf::from(config::FILE_NAME),
+    };
+    let config = Config::load(&config_path, cli.config.is_some())?;
+    let versions = config.versions()?;
+
     let new_label = path.display().to_string();
-    let new = parse_schema(&read(&path)?, &new_label, &fs_loader(dir_of(&path)))?;
+    let new = parse_schema(
+        &read(&path)?,
+        &new_label,
+        &fs_loader(dir_of(&path)),
+        versions.activerecord,
+    )?;
 
     let mut notices = Vec::new();
     // Only when comparing with git can models' ignored_columns be compared with the deployed state
@@ -80,12 +100,17 @@ fn run(cli: &Cli) -> Result<bool> {
             let label = old_path.display().to_string();
             let source = read(old_path)?;
             (
-                parse_schema(&source, &label, &fs_loader(dir_of(old_path)))?,
+                parse_schema(
+                    &source,
+                    &label,
+                    &fs_loader(dir_of(old_path)),
+                    versions.activerecord,
+                )?,
                 label,
             )
         }
         None => {
-            let repo = Repo::discover(dir_of(&path))?;
+            let repo = repo.take().context("no git repository")?;
             let base = repo.merge_base(cli.base.as_deref())?;
             let relative = repo.relative(&path)?;
             let label = format!("{}:{relative}", base.name);
@@ -100,7 +125,7 @@ fn run(cli: &Cli) -> Result<bool> {
                             .map(|bytes| String::from_utf8(bytes).context("not UTF-8"))
                             .transpose()
                     };
-                    parse_schema(&source, &label, &load)?
+                    parse_schema(&source, &label, &load, versions.activerecord)?
                 }
                 // Treated as created from an empty schema, which is reported so that it is never silent
                 None => {
@@ -142,18 +167,15 @@ fn run(cli: &Cli) -> Result<bool> {
         _ => (Models::default(), Models::default(), String::new()),
     };
     let mut findings = notices;
-    findings.extend(rules::check(&operations, |table, column| match &git_base {
-        None => IgnoredStatus::NotChecked,
-        Some(_) => ignored_status(table, column, &base_models, &head_models, &models_dir),
-    }));
+    findings.extend(rules::check(
+        &operations,
+        versions.mysql,
+        |table, column| match &git_base {
+            None => IgnoredStatus::NotChecked,
+            Some(_) => ignored_status(table, column, &base_models, &head_models, &models_dir),
+        },
+    ));
 
-    // Look for the config file at the repository root when using git, otherwise in the current directory
-    let config_path = match (&cli.config, &git_base) {
-        (Some(path), _) => path.clone(),
-        (None, Some((repo, _, _))) => repo.root().join(config::FILE_NAME),
-        (None, None) => PathBuf::from(config::FILE_NAME),
-    };
-    let config = Config::load(&config_path, cli.config.is_some())?;
     let (suppressed, findings): (Vec<_>, Vec<_>) = findings
         .into_iter()
         .partition(|finding| config.ignores(finding));
@@ -375,6 +397,11 @@ fn read(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
-fn parse_schema(source: &str, label: &str, load: &schema::Loader<'_>) -> Result<Schema> {
-    schema::parse_with(source, load).with_context(|| format!("cannot parse {label}"))
+fn parse_schema(
+    source: &str,
+    label: &str,
+    load: &schema::Loader<'_>,
+    activerecord: Version,
+) -> Result<Schema> {
+    schema::parse_with(source, load, activerecord).with_context(|| format!("cannot parse {label}"))
 }

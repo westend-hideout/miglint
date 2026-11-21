@@ -583,6 +583,43 @@ fn finds_the_schema_from_a_subdirectory() {
 }
 
 #[test]
+fn judges_with_the_mysql_version_in_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, content: &str| std::fs::write(dir.path().join(name), content).unwrap();
+    write(
+        "old.Schemafile",
+        "create_table \"users\" do |t|\n  t.string \"a\"\n  t.string \"b\"\nend\n",
+    );
+    write(
+        "new.Schemafile",
+        "create_table \"users\" do |t|\n  t.string \"a\"\n  t.string \"c\"\n  t.string \"b\"\nend\n",
+    );
+    let run = |config: &str| {
+        write(".miglint.yml", config);
+        miglint_in(dir.path(), &["--old", "old.Schemafile", "new.Schemafile"])
+    };
+
+    let out = run("mysql_version: \"8.0.28\"\n");
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains(
+            "warning[add-column-rebuild]: adding column users.c rebuilds the table on MySQL 8.0.28"
+        ),
+        "{}",
+        out.stdout
+    );
+    let out = run("mysql_version: \"8.0.29\"\n");
+    assert_eq!(out.stdout, "0 errors, 0 warnings, 0 undecidable\n");
+    let out = run("mysql_version: \"5.7\"\n");
+    assert_eq!(out.code, Some(2), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("MySQL 5.7 is not supported"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
 fn a_missing_config_given_explicitly_is_an_error() {
     let out = miglint(&["--old", BEFORE, AFTER, "--config", "no/such/config.yml"]);
 

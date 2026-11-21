@@ -26,6 +26,34 @@ jobs:
       - run: rustup default ${{ matrix.toolchain }}
       - run: cargo test --locked
 
+  # Checks miglint's judgments against real MySQL servers (tests/mysql.rs)
+  mysql:
+    name: mysql (${{ matrix.mysql }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both sides of each version where a judgment changes, and the newest of each series
+        mysql: ["8.0.11", "8.0.12", "8.0.13", "8.0.15", "8.0.16", "8.0.28", "8.0.29", "8.0", "8.4", "9"]
+    services:
+      mysql:
+        image: mysql:${{ matrix.mysql }}
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports: ["3306:3306"]
+        # Over TCP, so that the temporary server the image starts first (without networking) doesn't count
+        options: >-
+          --health-cmd "mysqladmin ping -h127.0.0.1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: cargo test --locked --test mysql -- --nocapture
+        env:
+          MIGLINT_TEST_MYSQL: mysql -h127.0.0.1 -P3306 -uroot
+
   lint:
     runs-on: ubuntu-latest
     steps:

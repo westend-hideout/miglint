@@ -2,12 +2,13 @@
 //!
 //! Categories:
 //! - A. Dangerous regardless of data size -> error
-//! - B. Depends on the database version -> not handled yet (to be added with a version setting)
+//! - B. Depends on the database version -> decided with the MySQL version (`mysql_version` in the config)
 //! - C. Depends on data size -> warning, with a way to check
 //!
 //! Every change that `diff` finds must end up in a rule or be known to be safe: a change that
 //! miglint can't classify is reported rather than passed silently.
-//! Claims about MySQL behavior were verified on MySQL 8.0.46 with ALGORITHM=INSTANT / INPLACE, LOCK=NONE.
+//! Claims about MySQL behavior were verified with ALGORITHM=INSTANT / INPLACE, LOCK=NONE on MySQL 8.0.11,
+//! 8.0.12, 8.0.13, 8.0.15, 8.0.16, 8.0.28, 8.0.29, 8.0.46, 8.4.13 and 9.7.4 (see tests/mysql.rs).
 //!
 //! Rule IDs are written by users to ignore results, so never change them once released.
 
@@ -16,9 +17,10 @@ use std::collections::BTreeMap;
 use crate::diff::{Operation, Side};
 use crate::models::IgnoredStatus;
 use crate::schema::Column;
+use crate::version::Version;
 
 /// All rule IDs. Used to catch typos in the config file.
-pub const RULES: [&str; 18] = [
+pub const RULES: [&str; 19] = [
     "remove-column",
     "rename-column",
     "rename-table",
@@ -31,6 +33,7 @@ pub const RULES: [&str; 18] = [
     "add-not-null-column",
     "add-index",
     "wide-index",
+    "add-column-rebuild",
     "add-auto-increment-column",
     "add-stored-generated-column",
     "add-expression-default-column",
@@ -70,21 +73,51 @@ pub struct Finding {
     pub new_line: Option<usize>,
 }
 
-/// Checks a list of operations.
+/// Checks a list of operations for a database running `mysql`.
 ///
 /// `ignored_status` takes `(table, column)` and returns whether ignored_columns is deployed.
 pub fn check(
     operations: &[Operation],
+    mysql: Version,
     ignored_status: impl Fn(&str, &str) -> IgnoredStatus,
 ) -> Vec<Finding> {
     operations
         .iter()
         .flat_map(|operation| {
-            check_one(operation, &ignored_status)
+            check_one(operation, mysql, &ignored_status)
                 .into_iter()
                 .chain(check_index_columns(operation))
         })
         .collect()
+}
+
+/// MySQL accepts expression defaults (`DEFAULT (now())`) from 8.0.13.
+fn supports_expression_defaults(mysql: Version) -> bool {
+    mysql.at_least(8, 0, 13)
+}
+
+/// The expression of an expression default. Rails dumps them in parentheses, like `-> { "(now())" }`;
+/// `CURRENT_TIMESTAMP` and the like without parentheses aren't expression defaults.
+fn expression_default(column: &Column) -> Option<&str> {
+    column
+        .default_function
+        .as_deref()
+        .filter(|expression| expression.trim_start().starts_with('('))
+}
+
+/// An expression default on a MySQL version that rejects it (with a syntax error).
+fn unsupported_expression_default(
+    column_name: &str,
+    expression: &str,
+    mysql: Version,
+) -> (String, String) {
+    (
+        format!("MySQL {mysql} doesn't support the expression default of {column_name}"),
+        format!(
+            "Expression defaults such as {expression} need MySQL 8.0.13 or later; on MySQL {mysql} the change fails \
+             with a syntax error. Upgrade MySQL, or set the value from the application instead."
+        ),
+    )
 }
 
 /// The schema file doesn't exist at the merge base, so everything in it looks new and nothing is checked.
@@ -166,6 +199,7 @@ fn row_count_query(table: &str) -> String {
 
 fn check_one(
     operation: &Operation,
+    mysql: Version,
     ignored_status: &impl Fn(&str, &str) -> IgnoredStatus,
 ) -> Vec<Finding> {
     let finding = |rule, severity, title: String, help: String| {
@@ -257,7 +291,14 @@ fn check_one(
             before,
             after,
             table_charset,
-        } => check_change_column(table, before, after, table_charset.as_deref(), finding),
+        } => check_change_column(
+            table,
+            before,
+            after,
+            table_charset.as_deref(),
+            mysql,
+            finding,
+        ),
         Operation::AddIndex { table, index } => {
             let mut help = String::new();
             if matches!(index.option("type"), Some("fulltext" | "spatial")) {
@@ -309,6 +350,8 @@ fn check_one(
                 row_count_query(table)
             ),
         )],
+        // Before 8.0.16, MySQL parses check constraints and ignores them (verified on 8.0.15: INSTANT)
+        Operation::AddCheckConstraint { .. } if !mysql.at_least(8, 0, 16) => Vec::new(),
         Operation::AddCheckConstraint { table, check } => vec![finding(
             "add-check-constraint",
             Severity::Warning,
@@ -320,7 +363,35 @@ fn check_one(
                 check.expression
             ),
         )],
-        Operation::AddColumn { table, column } => check_add_column(table, column, finding),
+        Operation::AddColumn {
+            table,
+            column,
+            at_end,
+        } => check_add_column(table, column, *at_end, mysql, finding),
+        // A new table has no rows, so only what the MySQL version can't do at all is reported
+        Operation::CreateTable { table, columns, .. } if !supports_expression_defaults(mysql) => {
+            columns
+                .iter()
+                .filter_map(|column| {
+                    let expression = expression_default(column)?;
+                    let (title, help) = unsupported_expression_default(
+                        &format!("{table}.{}", column.name),
+                        expression,
+                        mysql,
+                    );
+                    let mut found = finding(
+                        "add-expression-default-column",
+                        Severity::Error,
+                        title,
+                        help,
+                    );
+                    found.target = Some(format!("{table}.{}", column.name));
+                    found.line = column.line;
+                    found.new_line = Some(column.line);
+                    Some(found)
+                })
+                .collect()
+        }
         // Removing foreign keys and check constraints doesn't validate existing rows, so it isn't reported
         Operation::CreateTable { .. }
         | Operation::RemoveIndex { .. }
@@ -329,17 +400,47 @@ fn check_one(
     }
 }
 
-/// Adding a column to an existing table.
+/// Adding a column to an existing table. `at_end` tells whether it is added after all existing columns.
 fn check_add_column(
     table: &str,
     column: &Column,
+    at_end: bool,
+    mysql: Version,
     finding: impl Fn(&'static str, Severity, String, String) -> Finding,
 ) -> Vec<Finding> {
     let name = format!("{table}.{}", column.name);
     let row_count = row_count_query(table);
     let mut findings = Vec::new();
+    let auto_increment = column.option("auto_increment") == Some("true");
+    let generated = column.type_name == "virtual";
+    let expression = expression_default(column);
 
-    if column.option("auto_increment") == Some("true") {
+    // MySQL adds a column with INSTANT from 8.0.12, and in the middle of the table (`AFTER` an existing
+    // column, as Ridgepole writes it) from 8.0.29; before that it rebuilds the table in place.
+    // Columns reported below as blocking writes are left to those rules
+    if !auto_increment
+        && !generated
+        && expression.is_none()
+        && (!mysql.at_least(8, 0, 12) || (!at_end && !mysql.at_least(8, 0, 29)))
+    {
+        let reason = if mysql.at_least(8, 0, 12) {
+            "MySQL before 8.0.29 can add a column with INSTANT only after the last column"
+        } else {
+            "MySQL before 8.0.12 can't add a column with INSTANT"
+        };
+        findings.push(finding(
+            "add-column-rebuild",
+            Severity::Warning,
+            format!("adding column {name} rebuilds the table on MySQL {mysql}"),
+            format!(
+                "{reason}, so it rebuilds the table in place. Writes continue, but on a large table it takes time \
+                 and can cause replica lag. Adding the column after the last column (MySQL 8.0.12 and later) \
+                 or upgrading to MySQL 8.0.29 or later avoids the rebuild. Check the approximate row count:\n{row_count}"
+            ),
+        ));
+    }
+
+    if auto_increment {
         findings.push(finding(
             "add-auto-increment-column",
             Severity::Warning,
@@ -353,26 +454,32 @@ fn check_add_column(
         ));
     }
 
-    // Rails dumps MySQL expression defaults in parentheses, like `-> { "(now())" }`.
     // `CURRENT_TIMESTAMP` and the like without parentheses aren't expression defaults and can be added with INSTANT
-    if let Some(expression) = &column.default_function
-        && expression.trim_start().starts_with('(')
-    {
-        findings.push(finding(
-            "add-expression-default-column",
-            Severity::Warning,
-            format!("adding a column with an expression default {name}"),
-            format!(
-                "MySQL 8.0 adds a column with an expression default such as {expression} with the COPY algorithm, \
-                 which copies the table and blocks writes while it runs. \
-                 Instead, add the column without a default, then set the default in a separate change \
-                 (setting an expression default on an existing column doesn't copy the table). \
-                 Check the approximate row count:\n{row_count}"
-            ),
-        ));
+    if let Some(expression) = expression {
+        if supports_expression_defaults(mysql) {
+            findings.push(finding(
+                "add-expression-default-column",
+                Severity::Warning,
+                format!("adding a column with an expression default {name}"),
+                format!(
+                    "MySQL adds a column with an expression default such as {expression} with the COPY algorithm, \
+                     which copies the table and blocks writes while it runs. \
+                     Instead, add the column without a default, then set the default in a separate change \
+                     (setting an expression default on an existing column doesn't copy the table). \
+                     Check the approximate row count:\n{row_count}"
+                ),
+            ));
+        } else {
+            let (title, help) = unsupported_expression_default(&name, expression, mysql);
+            findings.push(finding(
+                "add-expression-default-column",
+                Severity::Error,
+                title,
+                help,
+            ));
+        }
     }
 
-    let generated = column.type_name == "virtual";
     if generated && column.option("stored") == Some("true") {
         findings.push(finding(
             "add-stored-generated-column",
@@ -412,10 +519,24 @@ fn check_change_column(
     before: &Column,
     after: &Column,
     table_charset: Option<&str>,
+    mysql: Version,
     finding: impl Fn(&'static str, Severity, String, String) -> Finding,
 ) -> Vec<Finding> {
     let column = format!("{table}.{}", after.name);
     let mut findings = Vec::new();
+    // Setting an expression default is INSTANT where it is supported, so only old versions are reported
+    if let Some(expression) = expression_default(after)
+        && expression_default(before) != Some(expression)
+        && !supports_expression_defaults(mysql)
+    {
+        let (title, help) = unsupported_expression_default(&column, expression, mysql);
+        findings.push(finding(
+            "add-expression-default-column",
+            Severity::Error,
+            title,
+            help,
+        ));
+    }
     let narrowing = narrowing(before, after);
     let shrink_help = "If existing data doesn't fit, the change fails or the data gets truncated, \
                        and MySQL copies the table while blocking writes.\n\
@@ -724,9 +845,15 @@ mod tests {
     use crate::schema::parse;
 
     fn check_sources(old: &str, new: &str) -> Vec<(&'static str, Severity)> {
-        check(&diff(&parse(old).unwrap(), &parse(new).unwrap()), |_, _| {
-            IgnoredStatus::NotChecked
-        })
+        check_sources_on(Version::NEWEST, old, new)
+    }
+
+    fn check_sources_on(mysql: Version, old: &str, new: &str) -> Vec<(&'static str, Severity)> {
+        check(
+            &diff(&parse(old).unwrap(), &parse(new).unwrap()),
+            mysql,
+            |_, _| IgnoredStatus::NotChecked,
+        )
         .into_iter()
         .map(|finding| (finding.rule, finding.severity))
         .collect()
@@ -964,6 +1091,7 @@ end"#,
             users("t.text \"body\"\nt.index [\"body\"], name: \"idx_body\", type: :fulltext");
         let found = check(
             &diff(&parse(&before).unwrap(), &parse(&after).unwrap()),
+            Version::NEWEST,
             |_, _| IgnoredStatus::NotChecked,
         );
         assert_eq!(found.len(), 1);
@@ -1252,6 +1380,71 @@ t.string "bio""#
         assert_eq!(
             check_sources(&users(r#"t.boolean "flag""#), &users(r#"t.integer "flag""#)),
             [("change-column-type", Severity::Warning)]
+        );
+    }
+
+    /// Verified with ALGORITHM=INSTANT / INPLACE, LOCK=NONE on MySQL 8.0.11 to 9.7.4 (see tests/mysql.rs).
+    #[test]
+    fn adding_columns_depends_on_the_mysql_version() {
+        let v = |major, minor, patch| Version::new(major, minor, patch);
+        let before = users("t.integer \"a\"\nt.integer \"b\"");
+        let at_end = users("t.integer \"a\"\nt.integer \"b\"\nt.integer \"c\"");
+        let middle = users("t.integer \"a\"\nt.integer \"c\"\nt.integer \"b\"");
+        let rebuild = [("add-column-rebuild", Severity::Warning)];
+        // Before 8.0.12 every column is added by rebuilding the table
+        assert_eq!(check_sources_on(v(8, 0, 11), &before, &at_end), rebuild);
+        // From 8.0.12, at the end with INSTANT (even with Ridgepole's `AFTER <last column>`)
+        assert_eq!(check_sources_on(v(8, 0, 12), &before, &at_end), []);
+        // In the middle, INSTANT only from 8.0.29
+        assert_eq!(check_sources_on(v(8, 0, 28), &before, &middle), rebuild);
+        assert_eq!(check_sources_on(v(8, 0, 29), &before, &middle), []);
+        assert_eq!(check_sources(&before, &middle), []);
+        // A VIRTUAL generated column doesn't rebuild the table
+        let with_virtual = users(
+            "t.integer \"a\"\nt.virtual \"v\", type: :integer, as: \"a + 1\"\nt.integer \"b\"",
+        );
+        assert_eq!(check_sources_on(v(8, 0, 11), &before, &with_virtual), []);
+    }
+
+    #[test]
+    fn expression_defaults_need_mysql_8_0_13() {
+        let v = |major, minor, patch| Version::new(major, minor, patch);
+        let before = users("t.string \"name\"");
+        let added = users("t.string \"name\"\nt.datetime \"at\", default: -> { \"(now())\" }");
+        assert_eq!(
+            check_sources_on(v(8, 0, 12), &before, &added),
+            [("add-expression-default-column", Severity::Error)]
+        );
+        assert_eq!(
+            check_sources_on(v(8, 0, 13), &before, &added),
+            [("add-expression-default-column", Severity::Warning)]
+        );
+        // Setting one on an existing column, or creating a table with one
+        let existing = users("t.datetime \"at\"");
+        let set = users("t.datetime \"at\", default: -> { \"(now())\" }");
+        assert_eq!(
+            check_sources_on(v(8, 0, 12), &existing, &set),
+            [("add-expression-default-column", Severity::Error)]
+        );
+        assert_eq!(check_sources_on(v(8, 0, 13), &existing, &set), []);
+        assert_eq!(
+            check_sources_on(v(8, 0, 12), "", &set),
+            [("add-expression-default-column", Severity::Error)]
+        );
+        assert_eq!(check_sources_on(v(8, 0, 13), "", &set), []);
+    }
+
+    #[test]
+    fn check_constraints_are_ignored_before_mysql_8_0_16() {
+        let before = users("t.integer \"age\"");
+        let after = users("t.integer \"age\"\nt.check_constraint \"age >= 0\"");
+        assert_eq!(
+            check_sources_on(Version::new(8, 0, 15), &before, &after),
+            []
+        );
+        assert_eq!(
+            check_sources_on(Version::new(8, 0, 16), &before, &after),
+            [("add-check-constraint", Severity::Warning)]
         );
     }
 
